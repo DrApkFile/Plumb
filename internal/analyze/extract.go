@@ -56,6 +56,7 @@ type Func struct {
 	ReturnRef   bool   // returns a pointer or map
 	Approx      bool   // read by the fallback scanner, not the parser
 
+	Builds  map[string]bool // types built with a composite literal (T{...}, &T{...})
 	RecvVar string          // receiver parameter name of a method
 	RecvPtr bool            // pointer receiver
 	PayTo   map[string]bool // root names of where coins or tokens are sent
@@ -327,6 +328,21 @@ func (sh *Shape) finish() {
 			}
 		}
 	}
+	// A type built inside a function that writes the realm's state is
+	// most likely stored there (posts.Set(id, &Post{...})).
+	for _, f := range sh.Funcs {
+		writesState := false
+		for v := range f.Assigns {
+			if _, ok := sh.Vars[v]; ok {
+				writesState = true
+			}
+		}
+		if writesState {
+			for t := range f.Builds {
+				sh.stored[t] = true
+			}
+		}
+	}
 	for _, f := range sh.Funcs {
 		if !f.Exported || f.ResultTypes == "" {
 			continue
@@ -505,7 +521,7 @@ func newFunc(name, file string, line int) *Func {
 	return &Func{Name: name, File: file, Line: line,
 		Calls: map[string]bool{}, Bare: map[string]bool{}, Recv1: map[string]bool{}, RecvCalls: map[string]bool{}, PkgCalls: map[string]string{},
 		Idents: map[string]bool{}, Addrs: map[string]bool{}, Assigns: map[string]bool{}, SetVals: map[string]string{},
-		PayTo: map[string]bool{}, Nums: map[string]int{}, Denoms: map[string]int{}, Ops: map[string]int{}}
+		PayTo: map[string]bool{}, Nums: map[string]int{}, Denoms: map[string]int{}, Ops: map[string]int{}, Builds: map[string]bool{}}
 }
 
 func readBody(fn *Func, body *ast.BlockStmt, imports map[string]string, text func(ast.Node) string, inRender bool, addLit func(*ast.BasicLit, bool)) {
@@ -612,6 +628,10 @@ func readBody(fn *Func, body *ast.BlockStmt, imports map[string]string, text fun
 			}
 		case *ast.Ident:
 			fn.Idents[n.Name] = true
+		case *ast.CompositeLit:
+			if id, ok := n.Type.(*ast.Ident); ok {
+				fn.Builds[id.Name] = true
+			}
 		case *ast.BasicLit:
 			if n.Kind == token.STRING {
 				for _, a := range AddrRe.FindAllString(n.Value, -1) {

@@ -157,8 +157,13 @@ func Build(oldP, newP *source.Package, opt Options) *Result {
 
 	oldS := analyze.Extract(pathOf(oldP, newP), oldP.Files, source.GnoVersion(modOf(oldP)))
 	newS := analyze.Extract(pathOf(newP, oldP), newP.Files, source.GnoVersion(modOf(newP)))
-	readImports(opt, oldP, oldS, &r.Old)
-	readImports(opt, newP, newS, &r.New)
+	// Both versions look in the same local trees (a version outside any
+	// tree borrows the other's), and an import read for one version but not
+	// the other is dropped from both, so the two sides are followed alike.
+	trees := localTrees(oldP, oldS, newP, newS)
+	readImports(opt, oldP, oldS, &r.Old, trees)
+	readImports(opt, newP, newS, &r.New, trees)
+	evenImports(oldS, newS, &r.Old, &r.New)
 	readState(opt, oldP, oldS, &r.Old)
 	readState(opt, newP, newS, &r.New)
 	r.Findings = analyze.Compare(oldS, newS)
@@ -344,7 +349,40 @@ func label(s Side) string {
 // Text writes the human report.
 // readImports reads the packages sh imports (up to source.MaxDeps), so the
 // analysis can follow calls into them.
-func readImports(opt Options, p *source.Package, sh *analyze.Shape, side *Side) {
+func localTrees(oldP *source.Package, oldS *analyze.Shape, newP *source.Package, newS *analyze.Shape) []string {
+	var out []string
+	for _, x := range []struct {
+		p  *source.Package
+		sh *analyze.Shape
+	}{{oldP, oldS}, {newP, newS}} {
+		if x.p.Remote {
+			continue
+		}
+		if t := source.FindTree(x.p.Name, x.sh.Path); t != "" && (len(out) == 0 || out[0] != t) {
+			out = append(out, t)
+		}
+	}
+	return out
+}
+
+func evenImports(oldS, newS *analyze.Shape, o, n *Side) {
+	for _, pair := range []struct {
+		a, b   *analyze.Shape
+		sa, sb *Side
+	}{{oldS, newS, o, n}, {newS, oldS, n, o}} {
+		for ip := range pair.a.Ext {
+			if _, imported := pair.b.Imports[ip]; imported && pair.b.Ext[ip] == nil {
+				delete(pair.a.Ext, ip)
+				pair.sa.ImportsRead--
+				pair.sa.NotRead = append(pair.sa.NotRead, ip)
+			}
+		}
+	}
+	sort.Strings(o.NotRead)
+	sort.Strings(n.NotRead)
+}
+
+func readImports(opt Options, p *source.Package, sh *analyze.Shape, side *Side, trees []string) {
 	var paths []string
 	for _, ip := range sortedImports(sh) {
 		if !source.IsStdlib(ip) {
@@ -360,11 +398,8 @@ func readImports(opt Options, p *source.Package, sh *analyze.Shape, side *Side) 
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	var trees []string
-	if !p.Remote {
-		if t := source.FindTree(p.Name, sh.Path); t != "" {
-			trees = append(trees, t)
-		}
+	if p.Remote {
+		trees = nil // an on-chain version reads its imports from the node
 	}
 	sh.Ext = map[string]*analyze.Shape{}
 	for i, ip := range paths {

@@ -407,7 +407,13 @@ func Personas(old, nw *Version) []Persona {
 			}
 			if addrRe.MatchString(a) && !seen[a] && len(seen) < 2 {
 				seen[a] = true
-				ps = append(ps, Persona{Name: "admin:" + n, Addr: a, Detail: fmt.Sprintf("%s, the address in %s", a, n)})
+				name := "admin:" + n
+				for _, p := range ps {
+					if p.Name == name {
+						name += "(" + v.Label + ")"
+					}
+				}
+				ps = append(ps, Persona{Name: name, Addr: a, Detail: fmt.Sprintf("%s, the address in %s", a, n)})
 			}
 		}
 	}

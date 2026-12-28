@@ -1,0 +1,191 @@
+package sim
+
+import (
+	"context"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/DrApkFile/plumb/internal/analyze"
+	"github.com/DrApkFile/plumb/internal/source"
+)
+
+func TestSplitSig(t *testing.T) {
+	p, r := splitSig("(realm, int64, address) (string, error)")
+	if strings.Join(p, "|") != "realm|int64|address" || strings.Join(r, "|") != "string|error" {
+		t.Fatalf("%q %q", p, r)
+	}
+	p, r = splitSig("(realm, map[string]int, func(int) bool) bool")
+	if len(p) != 3 || p[2] != "func(int) bool" || r[0] != "bool" {
+		t.Fatalf("%q %q", p, r)
+	}
+}
+
+func shapeOf(t *testing.T, dir string) (*analyze.Shape, map[string]string) {
+	t.Helper()
+	p, err := source.LoadDir(filepath.Join("..", "..", "testdata", dir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return analyze.Extract(p.Path, p.Files, ""), p.Files
+}
+
+func TestPlan(t *testing.T) {
+	sh, _ := shapeOf(t, "simvault/v1")
+	ps := Personas(&Version{Label: "old", Shape: sh, State: map[string]string{"owner": "g1535fpuxnsqn7en8wq6tg9v24f7625q208gj07d"}}, &Version{Label: "new", Shape: sh})
+	names := []string{}
+	for _, p := range ps {
+		names = append(names, p.Name)
+	}
+	// The chain's owner, then the owner written in the code (a different
+	// address here), each its own caller.
+	if strings.Join(names, ",") != "deployer,admin:owner,admin:owner(new),stranger,realm" || ps[1].Addr != "g1535fpuxnsqn7en8wq6tg9v24f7625q208gj07d" {
+		t.Fatalf("personas %v %+v", names, ps)
+	}
+	calls, skipped := Plan(sh, ps, 0)
+	byFunc := map[string]int{}
+	for _, c := range calls {
+		byFunc[c.Func]++
+		if c.Func == "Render" || c.Func == "Fee" {
+			t.Fatalf("planned a non-crossing function: %+v", c)
+		}
+	}
+	// SetFee and Withdraw take a signed int: 4 argument sets x 5 callers;
+	// SetOwner takes an address: 3 sets x 5 callers.
+	if byFunc["Withdraw"] != 20 || byFunc["SetFee"] != 20 || byFunc["SetOwner"] != 15 || len(skipped) != 0 {
+		t.Fatalf("plan %v skipped %v", byFunc, skipped)
+	}
+	// A cap drops whole functions and says so.
+	calls, skipped = Plan(sh, ps, 20)
+	if len(calls) > 20 || len(skipped) == 0 {
+		t.Fatalf("cap: %d calls, skipped %v", len(calls), skipped)
+	}
+	// Parameters plumb cannot fill are skipped with the reason.
+	odd := analyze.Extract("gno.land/r/x/y", map[string]string{"y.gno": "package y\nfunc Do(cur realm, m map[string]int) {}\n"}, "")
+	if _, sk := Plan(odd, ps, 0); len(sk) != 1 || !strings.Contains(sk[0], "map[string]int") {
+		t.Fatalf("skipped %v", sk)
+	}
+}
+
+func TestLiteralForIsSafe(t *testing.T) {
+	sh := analyze.Extract("gno.land/r/x/y", map[string]string{"y.gno": `package y
+var owner address = "g1jg8mtutu9khhfwc4nxmuhcpftf0pajdhfvsqf5"
+var name = "n"
+var fee int64 = 3
+var on = true
+var tree = avl.NewTree()
+type T int
+var custom T
+`}, "")
+	cases := []struct {
+		name, val, want string
+		ok              bool
+	}{
+		{"owner", "g1535fpuxnsqn7en8wq6tg9v24f7625q208gj07d", `address("g1535fpuxnsqn7en8wq6tg9v24f7625q208gj07d")`, true},
+		{"owner", `g1x") ; panic("pwned`, "", false},
+		{"name", "a\"\n}\nfunc init() { panic(1) }", `"a\"\n}\nfunc init() { panic(1) }"`, true},
+		{"fee", "42", "42", true},
+		{"fee", "4; panic(1)", "", false},
+		{"on", "false", "false", true},
+		{"tree", "(struct{...})", "", false},
+		{"custom", "3", "", false},
+		{"missing", "3", "", false},
+	}
+	for _, c := range cases {
+		got, ok := literalFor(sh, c.name, c.val)
+		if ok != c.ok || got != c.want {
+			t.Errorf("%s=%q: got %q %v, want %q %v", c.name, c.val, got, ok, c.want, c.ok)
+		}
+	}
+}
+
+func TestParseOutcome(t *testing.T) {
+	o := &Outcome{}
+	parseOutcome(o, "x\n\n// Output:\n// PLUMB-REALM 990ugnot\n// PLUMB-CALLER 10ugnot\n")
+	if !o.Ran || !o.OK || o.RealmAfter != "990ugnot" || o.CallerAfter != "10ugnot" {
+		t.Fatalf("%+v", o)
+	}
+	o = &Outcome{}
+	parseOutcome(o, "x\n\n// Error:\n// only owner\n")
+	if !o.Ran || o.OK || o.Error != "only owner" {
+		t.Fatalf("%+v", o)
+	}
+	o = &Outcome{}
+	parseOutcome(o, "x\n\n// Error:\n// gno.land/r/plumb/sim/plumbsim0003/z_plumb_z0003.gno:16:2-7: something\n")
+	if o.Ran {
+		t.Fatalf("a harness error counted as the realm refusing: %+v", o)
+	}
+}
+
+func TestCompareOutcomes(t *testing.T) {
+	sh, _ := shapeOf(t, "simvault/v1")
+	v := &Version{Shape: sh, Coins: DefaultCoins}
+	call := func(fn, persona string) Call {
+		return Call{Key: fn + "|" + persona + "|typical", Func: fn, Persona: Persona{Name: persona}, ArgSet: "typical"}
+	}
+	old := &Side{Built: true, Outcomes: map[string]*Outcome{
+		"SetOwner|stranger|typical": {Call: call("SetOwner", "stranger"), Ran: true, Error: "only owner"},
+		"Withdraw|admin|typical":    {Call: call("Withdraw", "admin"), Ran: true, OK: true, RealmAfter: "990000ugnot"},
+		"SetFee|admin|typical":      {Call: call("SetFee", "admin"), Ran: true, OK: true, RealmAfter: "1000000ugnot"},
+	}}
+	nw := &Side{Built: true, Outcomes: map[string]*Outcome{
+		"SetOwner|stranger|typical": {Call: call("SetOwner", "stranger"), Ran: true, OK: true, RealmAfter: "1000000ugnot"},
+		"Withdraw|admin|typical":    {Call: call("Withdraw", "admin"), Ran: true, OK: true, RealmAfter: "900000ugnot"},
+		"SetFee|admin|typical":      {Call: call("SetFee", "admin"), Ran: true, Error: "paused"},
+	}}
+	got := map[string]analyze.Severity{}
+	for _, d := range Compare(old, nw, v, v) {
+		got[d.Func+" "+d.Kind] = d.Severity
+	}
+	if got["SetOwner now-allows"] != analyze.High || got["Withdraw pays-differently"] != analyze.High || got["SetFee now-refuses"] != analyze.Medium {
+		t.Fatalf("%v", got)
+	}
+}
+
+func TestFiletestQuotesEverything(t *testing.T) {
+	c := Call{Func: "SetOwner", Persona: Persona{Name: "stranger", Addr: FakeAddr("stranger")}, Args: []string{`address("` + FakeAddr("x") + `")`}}
+	src := filetest("z0001", "gno.land/r/plumbtest/vault", source.RealmAddress("gno.land/r/plumbtest/vault"), DefaultCoins, c, styles[0], false)
+	for _, want := range []string{"PKGPATH: gno.land/r/plumb/sim/plumbsim0001", `target "gno.land/r/plumbtest/vault"`, "testing.SetOriginCaller(plumbCaller)", "target.SetOwner(cross(cur), address(\""} {
+		if !strings.Contains(src, want) {
+			t.Errorf("missing %q in\n%s", want, src)
+		}
+	}
+	c.Persona = Persona{Name: "realm", Addr: FakeAddr("stranger"), Realm: OtherRealm}
+	src = filetest("z0002", "gno.land/r/plumbtest/vault", "g1x", DefaultCoins, c, styles[0], false)
+	if !strings.Contains(src, "func viaRealm(cur realm) {\n\ttarget.SetOwner(cross(cur),") || !strings.Contains(src, "viaRealm(cross(cur))") {
+		t.Errorf("realm persona not routed through a crossing function:\n%s", src)
+	}
+}
+
+// TestRunWithGno runs the real simulation when a gno command is given:
+// PLUMB_GNO=/path/to/gno PLUMB_GNOROOT=/path/to/gno-checkout go test ./internal/sim -run RunWithGno
+func TestRunWithGno(t *testing.T) {
+	gno := os.Getenv("PLUMB_GNO")
+	if gno == "" {
+		t.Skip("set PLUMB_GNO to run the simulation against a real gno command")
+	}
+	mk := func(label, dir string) *Version {
+		sh, files := shapeOf(t, dir)
+		return &Version{Label: label, Path: sh.Path, Files: files, Shape: sh, State: map[string]string{}, Coins: -1}
+	}
+	res, err := Run(context.Background(), Config{Gno: gno, GnoRoot: os.Getenv("PLUMB_GNOROOT")}, mk("old", "simvault/v1"), mk("new", "simvault/v2"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !res.Old.Built || !res.New.Built {
+		t.Fatalf("build: %q %q", res.Old.BuildErr, res.New.BuildErr)
+	}
+	found := false
+	for _, d := range res.Diffs {
+		if d.Func == "SetOwner" && d.Kind == "now-allows" && d.Severity == analyze.High {
+			found = true
+		}
+		if d.Func == "Withdraw" || d.Func == "SetFee" {
+			t.Errorf("unchanged function reported: %+v", d)
+		}
+	}
+	if !found {
+		t.Fatalf("the open SetOwner was not found: %+v", res.Diffs)
+	}
+}

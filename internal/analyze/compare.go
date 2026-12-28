@@ -990,11 +990,26 @@ func compareInits(add func(Finding), old, new *Shape) {
 			for k := range f.Calls {
 				m.Calls[k] = true
 			}
+			for k, v := range f.Nums {
+				m.Nums[k] += v
+			}
+			for k, v := range f.Denoms {
+				m.Denoms[k] += v
+			}
+			for k, v := range f.Ops {
+				m.Ops[k] += v
+			}
+			for k := range f.Assigns {
+				m.Assigns[k] = true
+			}
 		}
 		return m, nil
 	}
 	o, _ := merged(old)
 	n, _ := merged(new)
+	if n.File != "" && o.File != "" {
+		maths(add, true, "init", o, n, old, new, false)
+	}
 	for _, target := range sortedKeys(n.SetVals) {
 		root := target
 		if i := strings.IndexAny(root, ".["); i >= 0 {
