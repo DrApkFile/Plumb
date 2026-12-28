@@ -65,7 +65,13 @@ Findings are places to read, not verdicts; a clean result does not mean safe.
 `, exitFindings, exitUsage, exitError)
 }
 
-func run(args []string, stdout, stderr io.Writer) int {
+func run(args []string, stdout, stderr io.Writer) (code int) {
+	defer func() {
+		if r := recover(); r != nil {
+			fmt.Fprintf(stderr, "%s: internal error, no result was produced: %v\nPlease report this with the two versions you compared.\n", toolName, r)
+			code = exitError
+		}
+	}()
 	fs := flag.NewFlagSet(toolName, flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	remote := fs.String("remote", envOr("PLUMB_REMOTE", defaultRemote), "node RPC address used for on-chain packages (env PLUMB_REMOTE)")
@@ -80,9 +86,16 @@ func run(args []string, stdout, stderr io.Writer) int {
 	timeout := fs.Duration("timeout", 60*time.Second, "time limit for reading from the node")
 	showVersion := fs.Bool("version", false, "print the version and exit")
 
-	// Allow flags before, between and after the two positional arguments.
-	var pos []string
+	// Allow flags before, between and after the two positional arguments;
+	// everything after a bare "--" is positional.
+	var pos, after []string
 	rest := args
+	for i, a := range args {
+		if a == "--" {
+			rest, after = args[:i], args[i+1:]
+			break
+		}
+	}
 	for {
 		if err := fs.Parse(rest); err != nil {
 			if errors.Is(err, flag.ErrHelp) {
@@ -98,6 +111,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 		pos = append(pos, fs.Arg(0))
 		rest = fs.Args()[1:]
 	}
+	pos = append(pos, after...)
 
 	if *showVersion {
 		fmt.Fprintf(stdout, "%s %s\n", toolName, version)
@@ -116,6 +130,10 @@ func run(args []string, stdout, stderr io.Writer) int {
 	case "text", "markdown", "md", "json":
 	default:
 		fmt.Fprintf(stderr, "%s: -format must be text, markdown or json\n", toolName)
+		return exitUsage
+	}
+	if *height < 0 {
+		fmt.Fprintf(stderr, "%s: -height must be 0 (latest) or a block height\n", toolName)
 		return exitUsage
 	}
 	if *ctxLines < 0 || *ctxLines > 1000 {
@@ -138,6 +156,13 @@ func run(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "%s: warning: %s is plain http, so anyone on the network path could change the code you are shown. Prefer https.\n", toolName, *remote)
 	}
 
+	// A pasted gnoweb link names a network; plumb reads from -remote only.
+	for _, a := range pos {
+		if h := source.HostOf(a); h != "" && h != "gno.land" && h != "www.gno.land" && !strings.Contains(*remote, h) {
+			fmt.Fprintf(stderr, "%s: warning: %s is a link from %s, but plumb reads packages from %s. Pass that network's node with -remote if you meant it.\n", toolName, a, h, *remote)
+		}
+	}
+
 	ctx, cancel := context.WithTimeout(context.Background(), *timeout)
 	defer cancel()
 	client := &source.Client{Remote: *remote, Height: *height}
@@ -152,7 +177,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return exitError
 	}
 
-	res := report.Build(oldP, newP, report.Options{Context: *ctxLines, IncludeTests: *tests, Tool: toolName, Version: version})
+	res := report.Build(oldP, newP, report.Options{Context: *ctxLines, IncludeTests: *tests, Tool: toolName, Version: version, Node: *remote, Height: *height})
 	switch *format {
 	case "json":
 		if err := report.JSON(stdout, res, *summary); err != nil {

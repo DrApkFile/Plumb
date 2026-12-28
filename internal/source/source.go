@@ -48,9 +48,25 @@ func (p *Package) FileNames() []string {
 // the tool read gigabytes.
 const (
 	MaxFiles    = 500
-	MaxFileSize = 2 << 20 // 2 MiB, well above gno.land's own per-file limits
+	MaxFileSize = 2 << 20  // 2 MiB, well above gno.land's own per-file limits
+	MaxTotal    = 32 << 20 // per package
 	maxRPCBody  = 8 << 20
 )
+
+// badName reports a file name that is not a plain name, or holds control or
+// hidden characters that could disturb a terminal or a reader.
+func badName(name string) bool {
+	if name == "" || name == "." || name == ".." || name != path.Base(name) || strings.ContainsAny(name, "/\\") {
+		return true
+	}
+	for _, c := range name {
+		if c < 0x20 || c == 0x7f || (c >= 0x80 && c <= 0x9f) || (c >= 0x200b && c <= 0x200f) ||
+			(c >= 0x202a && c <= 0x202e) || (c >= 0x2066 && c <= 0x2069) || c == 0x2060 || c == 0xfeff || c == 0x061c {
+			return true
+		}
+	}
+	return false
+}
 
 // IsLocal reports whether arg names something on disk. A path that exists is
 // local; so is anything starting with ".", "/" or "~".
@@ -107,6 +123,18 @@ func PkgPathFromArg(arg, domain string) (string, error) {
 	return s, nil
 }
 
+// HostOf returns the host of a pasted web address, or "".
+func HostOf(arg string) string {
+	if !strings.HasPrefix(arg, "http://") && !strings.HasPrefix(arg, "https://") {
+		return ""
+	}
+	u, err := url.Parse(strings.TrimSpace(arg))
+	if err != nil {
+		return ""
+	}
+	return u.Hostname()
+}
+
 // LoadDir reads the package files of a directory: .gno files, gnomod.toml,
 // README/LICENSE. It does not descend into subdirectories, because in Gno a
 // subdirectory is a different package.
@@ -121,6 +149,7 @@ func LoadDir(dir string) (*Package, error) {
 		return nil, err
 	}
 	p := &Package{Name: filepath.Clean(dir), Files: map[string]string{}}
+	total := 0
 	for _, e := range entries {
 		if e.IsDir() || !e.Type().IsRegular() && e.Type()&fs.ModeSymlink == 0 {
 			continue
@@ -128,6 +157,9 @@ func LoadDir(dir string) (*Package, error) {
 		name := e.Name()
 		if !IsPackageFile(name) {
 			continue
+		}
+		if badName(name) {
+			return nil, fmt.Errorf("%s: refusing a file name with control or hidden characters (%q)", dir, name)
 		}
 		full := filepath.Join(dir, name)
 		info, err := os.Stat(full) // follows symlinks
@@ -142,6 +174,10 @@ func LoadDir(dir string) (*Package, error) {
 			return nil, err
 		}
 		p.Files[name] = string(b)
+		total += len(b)
+		if total > MaxTotal {
+			return nil, fmt.Errorf("%s holds more than %d bytes of package files", dir, MaxTotal)
+		}
 		if len(p.Files) > MaxFiles {
 			return nil, fmt.Errorf("%s holds more than %d package files", dir, MaxFiles)
 		}
@@ -240,7 +276,12 @@ func (c *Client) Query(ctx context.Context, qpath string, data []byte) ([]byte, 
 	req.Header.Set("Content-Type", "application/json")
 	hc := c.HTTP
 	if hc == nil {
-		hc = &http.Client{Timeout: 30 * time.Second}
+		hc = &http.Client{
+			Timeout: 30 * time.Second,
+			// Never follow a redirect: it could silently move the read to
+			// another node or from https to http.
+			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+		}
 	}
 	res, err := hc.Do(req)
 	if err != nil {
@@ -253,6 +294,9 @@ func (c *Client) Query(ctx context.Context, qpath string, data []byte) ([]byte, 
 	}
 	if len(raw) > maxRPCBody {
 		return nil, fmt.Errorf("%s sent more than %d bytes", c.Remote, maxRPCBody)
+	}
+	if res.StatusCode >= 300 && res.StatusCode < 400 {
+		return nil, fmt.Errorf("%s answered with a redirect (HTTP %d) to %q; plumb does not follow redirects, pass the final address with -remote", c.Remote, res.StatusCode, res.Header.Get("Location"))
 	}
 	if res.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("%s answered HTTP %d", c.Remote, res.StatusCode)
@@ -316,6 +360,7 @@ func (c *Client) LoadRemote(ctx context.Context, pkgPath string) (*Package, erro
 		return nil, err
 	}
 	p := &Package{Name: pkgPath, Path: pkgPath, Remote: true, Files: map[string]string{}}
+	total := 0
 	for _, name := range strings.Split(strings.TrimSpace(string(listing)), "\n") {
 		name = strings.TrimSpace(name)
 		if name == "" {
@@ -323,7 +368,7 @@ func (c *Client) LoadRemote(ctx context.Context, pkgPath string) (*Package, erro
 		}
 		// File names come from the node: refuse anything that is not a plain
 		// file name, so output paths can never escape or mislead.
-		if name != path.Base(name) || strings.ContainsAny(name, "/\\\x00") || name == "." || name == ".." {
+		if badName(name) {
 			return nil, fmt.Errorf("%s listed a strange file name %q", c.Remote, name)
 		}
 		if len(p.Files) >= MaxFiles {
@@ -337,6 +382,10 @@ func (c *Client) LoadRemote(ctx context.Context, pkgPath string) (*Package, erro
 			return nil, fmt.Errorf("%s/%s is larger than %d bytes", pkgPath, name, MaxFileSize)
 		}
 		p.Files[name] = string(body)
+		total += len(body)
+		if total > MaxTotal {
+			return nil, fmt.Errorf("%s is larger than %d bytes in total", pkgPath, MaxTotal)
+		}
 	}
 	if len(p.Files) == 0 {
 		return nil, fmt.Errorf("%s has no files", pkgPath)

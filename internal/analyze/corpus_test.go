@@ -16,6 +16,7 @@ func TestCorpus(t *testing.T) {
 		t.Skip("set PLUMB_CORPUS to a folder of gno packages")
 	}
 	pkgs, files, unparsed := 0, 0, 0
+	var prev *Shape
 	_ = filepath.WalkDir(root, func(p string, d os.DirEntry, err error) error {
 		if err != nil || !d.IsDir() {
 			return nil
@@ -42,6 +43,12 @@ func TestCorpus(t *testing.T) {
 		if fs := Compare(s, s); len(fs) != 0 {
 			t.Errorf("%s compared with itself gave %d findings", rel, len(fs))
 		}
+		// Unrelated packages compared both ways: must not crash.
+		if prev != nil {
+			Compare(prev, s)
+			Compare(s, prev)
+		}
+		prev = s
 		return nil
 	})
 	t.Logf("%d packages, %d files, %d unparsed", pkgs, files, unparsed)

@@ -102,7 +102,7 @@ func TestLive(t *testing.T) {
 		t.Skip("set PLUMB_LIVE_RPC to a node address to run")
 	}
 	code, out, errs := runCLI("-remote", rpc, "-summary", "gno.land/r/docs/minisocial/v1", "gno.land/r/docs/minisocial/v2")
-	if code != 0 || !strings.Contains(out, "New function: UpdatePost") || !strings.Contains(out, "(on chain)") {
+	if code != 0 || !strings.Contains(out, "New function: UpdatePost") || !strings.Contains(out, "(on chain, read from ") {
 		t.Fatalf("live run: code %d\n%s\n%s", code, out, errs)
 	}
 }
@@ -124,5 +124,55 @@ func TestHostileLocalFiles(t *testing.T) {
 		if strings.Contains(out, "\x1b[2J") {
 			t.Fatalf("%s: raw escape reached the output", f)
 		}
+	}
+}
+
+func TestArgsEdgeCases(t *testing.T) {
+	if code, _, errs := runCLI("-height", "-5", v1, v2); code != exitUsage || !strings.Contains(errs, "-height") {
+		t.Errorf("negative height: %d %q", code, errs)
+	}
+	// after --, a name starting with - is a path, not a flag
+	if code, _, errs := runCLI("-summary", "--", v1, "-not-a-flag"); code != exitError || !strings.Contains(errs, "new version") {
+		t.Errorf("-- handling: %d %q", code, errs)
+	}
+	_, _, errs := runCLI("-remote", "http://127.0.0.1:1", "-timeout", "1s", "https://test12.testnets.gno.land/r/x/y", v2)
+	if !strings.Contains(errs, "link from test12.testnets.gno.land") {
+		t.Errorf("no host mismatch warning: %q", errs)
+	}
+}
+
+// A high finding anywhere must trip -fail-on high, whatever else is listed
+// first (regression: a changed deployer used to be put first).
+func TestFailOnSeesEveryFinding(t *testing.T) {
+	dir := t.TempDir()
+	mk := func(side, creator string, extra string) string {
+		d := dir + "/" + side
+		_ = os.Mkdir(d, 0o755)
+		_ = os.WriteFile(d+"/gnomod.toml", []byte("module = \"gno.land/r/x/y\"\n\n[addpkg]\n  creator = \""+creator+"\"\n"), 0o644)
+		_ = os.WriteFile(d+"/y.gno", []byte("package y\nvar owner address\n"+extra), 0o644)
+		return d
+	}
+	a := mk("a", "g1tpq0klxwkd5m48hahagwnstrvqepaz7rzw4t0l", "")
+	b := mk("b", "g1lk9wxrt8ddhd0xmnvv9e8vtk5yyq0lr2ln9snv", "func Drain(cur realm) { banker.NewBanker(banker.BankerTypeRealmSend).SendCoins(x, y, z) }\n")
+	code, out, _ := runCLI("-fail-on", "high", "-summary", a, b)
+	if code != exitFindings {
+		t.Fatalf("-fail-on high returned %d\n%s", code, out)
+	}
+	if i, j := strings.Index(out, "HIGH"), strings.Index(out, "MEDIUM"); i < 0 || j < 0 || i > j {
+		t.Fatalf("findings not ordered high first:\n%s", out)
+	}
+}
+
+// File names with control characters are refused, so they can never reach
+// the terminal.
+func TestControlCharacterFileName(t *testing.T) {
+	dir := t.TempDir()
+	_ = os.Mkdir(dir+"/a", 0o755)
+	_ = os.Mkdir(dir+"/b", 0o755)
+	_ = os.WriteFile(dir+"/a/x.gno", []byte("package x\n"), 0o644)
+	_ = os.WriteFile(dir+"/b/x\x1b[2K\x1b[1Gok.gno", []byte("package x\nfunc F(cur realm) {}\n"), 0o644)
+	code, out, errs := runCLI(dir+"/a", dir+"/b")
+	if code != exitError || !strings.Contains(errs, "control or hidden characters") || strings.Contains(out+errs, "\x1b[2K") {
+		t.Fatalf("code %d out %q err %q", code, out, errs)
 	}
 }

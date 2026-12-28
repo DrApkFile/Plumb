@@ -3,7 +3,6 @@ package analyze
 import (
 	"path/filepath"
 	"sort"
-	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -294,6 +293,9 @@ func Edit(cur realm, id, text string) error {
 // A package with thousands of functions calling each other must still be
 // compared quickly (the helper walk is indexed, not a scan per call).
 func TestLargePackageIsFast(t *testing.T) {
+	if testing.Short() {
+		t.Skip("timing test; skipped with -short (the race detector slows it about tenfold)")
+	}
 	var a, b strings.Builder
 	a.WriteString("package y\nvar n int\n")
 	b.WriteString("package y\nvar n int\n")
@@ -316,5 +318,3 @@ func TestLargePackageIsFast(t *testing.T) {
 	}
 	_ = fs
 }
-
-func itoa(i int) string { return strconv.Itoa(i) }

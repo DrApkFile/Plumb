@@ -273,7 +273,11 @@ func makeHunk(edits []Edit, start, end int) Hunk {
 // Unified renders a complete unified diff of two texts. It returns "" when
 // the texts are equal.
 func Unified(oldName, newName, oldText, newText string, ctx int) string {
-	edits := Lines(SplitLines(oldText), SplitLines(newText))
+	return UnifiedEdits(oldName, newName, Lines(SplitLines(oldText), SplitLines(newText)), ctx)
+}
+
+// UnifiedEdits renders an edit script already computed with Lines.
+func UnifiedEdits(oldName, newName string, edits []Edit, ctx int) string {
 	hunks := Hunks(edits, ctx)
 	if len(hunks) == 0 {
 		return ""

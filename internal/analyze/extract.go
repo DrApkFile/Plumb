@@ -1,6 +1,7 @@
 // Package analyze reads the shape of a Gno package (its callable functions,
-// imports, constants, hard-coded addresses and sensitive calls) and compares
-// two versions of it, returning the changes a reviewer should look at first.
+// guards, imports, constants, hard-coded addresses and money movements) and
+// compares two versions of it, returning the changes a reviewer should read
+// first.
 //
 // It is a reading aid, not an auditor: every finding is a place to read, and
 // a clean result does not mean the new version is safe.
@@ -10,14 +11,23 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"path"
 	"regexp"
 	"sort"
 	"strings"
 )
 
+// Guard is a statement that refuses some calls: an assert-style call, or an
+// `if` whose body panics or returns an error.
+type Guard struct {
+	Text     string // normalised: "if <cond>" or "call <name>"
+	Words    string // sorted identifiers of the condition, to pair a changed guard with its old form
+	Identity bool   // about who is calling (caller, owner, admin, permissions, ...)
+}
+
 // Func is one function or method.
 type Func struct {
-	Key      string // "Name" or "Type.Name"
+	Key      string // "Name", "Type.Name", or "init@file.gno" for init functions
 	Name     string
 	Recv     string
 	Exported bool // name exported and, for a method, its type exported too
@@ -26,14 +36,21 @@ type Func struct {
 	File     string
 	Line     int
 
-	Calls     map[string]bool // called names: "SendCoins" and "banker.SendCoins"
-	Idents    map[string]bool // identifiers used in the body
-	Addrs     map[string]bool // address literals in the body
-	Assigns   map[string]bool // root names written to (x = .., x.f = .., x[k]++, x.Set(..))
-	Checks    []string        // guard checks: assert-style calls and `if <identity> { panic/return }`
-	Callback  bool            // takes a func-typed parameter
-	ReturnRef bool            // returns a pointer, slice or map
-	Approx    bool            // read by the fallback scanner, not the parser
+	Calls     map[string]bool   // called names: "SendCoins" and "banker.SendCoins" (and coin method values)
+	Bare      map[string]bool   // plain calls f(...) to a name that is not an import
+	Recv1     map[string]bool   // method calls x.M(...) where x is a local name or a call, not an import
+	PkgCalls  map[string]string // "alias.Name" -> import path, for calls into imported packages
+	Idents    map[string]bool   // identifiers used in the body
+	Addrs     map[string]bool   // address literals in the body
+	Assigns   map[string]bool   // root names written to (x = .., x.f = .., x[k]++, x.Set(..))
+	SetVals   map[string]string // simple `name = value` assignments, value normalised
+	Guards    []Guard
+	CoinSites int  // places in the body that send, issue or remove coins
+	Origin    bool // calls OriginCaller
+	Previous  bool // calls Previous / PreviousRealm
+	Callback  bool // takes a func-typed or interface-typed parameter
+	ReturnRef bool // returns a pointer or map
+	Approx    bool // read by the fallback scanner, not the parser
 }
 
 // Value is a package-level constant or variable.
@@ -49,8 +66,9 @@ type Value struct {
 
 // Loc is a place in a file.
 type Loc struct {
-	File string
-	Line int
+	File       string
+	Line       int
+	RenderOnly bool // the literal only appears inside Render (display text)
 }
 
 // Shape is the shape of one package version.
@@ -63,11 +81,22 @@ type Shape struct {
 	Consts     map[string]*Value
 	Vars       map[string]*Value
 	Addrs      map[string]Loc
-	names      map[string][]*Func // bare function or method name -> functions, sorted by key
-
 	// Unparsed lists files the Go parser could not read (for example newer
 	// Gno syntax); their functions come from a simpler line scanner.
 	Unparsed []string
+
+	names map[string][]*Func // bare name -> functions, sorted by key
+
+	// memo caches results of walks over the call graph (keyed by function and
+	// question), since the same helpers are asked about many times.
+	memoGuards map[*Func][]Guard
+	memoReach  map[reachKey][2]string
+	memoOrigin map[*Func]bool
+}
+
+type reachKey struct {
+	f    *Func
+	what string
 }
 
 // byName indexes functions and methods by bare name (built once).
@@ -76,16 +105,22 @@ func (s *Shape) byName() map[string][]*Func {
 		return s.names
 	}
 	s.names = map[string][]*Func{}
-	keys := make([]string, 0, len(s.Funcs))
-	for k := range s.Funcs {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-	for _, k := range keys {
+	for _, k := range sortedKeys(s.Funcs) {
 		f := s.Funcs[k]
 		s.names[f.Name] = append(s.names[f.Name], f)
 	}
 	return s.names
+}
+
+// Inits returns the package's init functions, in file order.
+func (s *Shape) Inits() []*Func {
+	var out []*Func
+	for _, k := range sortedKeys(s.Funcs) {
+		if s.Funcs[k].Name == "init" && s.Funcs[k].Recv == "" {
+			out = append(out, s.Funcs[k])
+		}
+	}
+	return out
 }
 
 // IsTestFile reports whether a file is a test or filetest, which never ship
@@ -97,9 +132,44 @@ func IsTestFile(name string) bool {
 // AddrRe matches a gno.land bech32 address (g1 + 38 data characters).
 var AddrRe = regexp.MustCompile(`\bg1[02-9ac-hj-np-z]{38}\b`)
 
+var (
+	// CheckCallRe: calls that guard a function (assert/require/only helpers,
+	// permission wrappers, authz helpers).
+	CheckCallRe = regexp.MustCompile(`(?i)^(assert\w*|only\w+|require\w*|check(owner|admin|auth|caller|role|access|permission|member)\w*|isusercall|isorigincall|withpermission|haspermission|checkpermission|doby\w+|doas\w+|authorize\w*|mustbe\w+)$`)
+
+	// identityRe: words that mark a condition as being about who is calling.
+	identityRe = regexp.MustCompile(`(?i)^(caller|sender|signer|owner|owners|admin|admins|authority|operator|guardian|governor|council|member|members|minter|whitelist|allowlist|previous|previousrealm|origincaller|currentrealm|isuser|isusercall|isorigincall|author|creator|poster)$|owner|admin|perm|role|caller|authori`)
+
+	// refusalRe: an error or message that says the caller is not allowed.
+	refusalRe = regexp.MustCompile(`(?i)(unauthori|forbidden|notallowed|not allowed|permission|onlyowner|only the|access denied|notowner|not owner|notadmin)`)
+
+	// mutatorRe: method names that usually change the receiver.
+	mutatorRe = regexp.MustCompile(`^(Set|Remove|Delete|Append|Push|Pop|Insert|Put|Clear|Add|Inc|Dec|Store|Update|Replace)\w*$`)
+
+	coinNames = map[string]bool{"SendCoins": true, "IssueCoin": true, "RemoveCoin": true}
+
+	// qualRe strips the package names that moved around in Gno's standard
+	// library (std -> chain, runtime, banker, unsafe), so a move is not a change.
+	qualRe = regexp.MustCompile(`\b(std|chain|runtime|banker|unsafe)\.`)
+
+	errPassRe   = regexp.MustCompile(`^\(?\s*err\w*\s*!=\s*nil\s*\)?$`)
+	errReturnRe = regexp.MustCompile(`return\s+(Err|err[A-Z]|errors\.|ufmt\.Errorf|fmt\.Errorf)`)
+)
+
+// normCode normalises code text for comparing guards and values.
+func normCode(s string) string {
+	s = strings.ReplaceAll(s, "std.Address(", "address(")
+	s = qualRe.ReplaceAllString(s, "")
+	s = strings.ReplaceAll(s, "cur.Previous()", "PreviousRealm()")
+	return strings.Join(strings.Fields(s), " ")
+}
+
+var goWords = map[string]bool{"nil": true, "true": true, "false": true, "len": true, "string": true, "int": true,
+	"int64": true, "uint64": true, "address": true, "err": true, "ok": true}
+
 // Extract reads the non-test .gno files of a package.
 func Extract(pkgPath string, files map[string]string, gnoVersion string) *Shape {
-	info := &Shape{
+	sh := &Shape{
 		Path:       pkgPath,
 		IsRealm:    isRealmPath(pkgPath),
 		GnoVersion: gnoVersion,
@@ -111,30 +181,50 @@ func Extract(pkgPath string, files map[string]string, gnoVersion string) *Shape 
 	}
 	names := make([]string, 0, len(files))
 	for n := range files {
-		names = append(names, n)
+		if strings.HasSuffix(n, ".gno") && !IsTestFile(n) {
+			names = append(names, n)
+		}
 	}
 	sort.Strings(names)
+
+	// First pass: parse, and learn which package types are function or
+	// interface types (for callback parameters declared with a named type).
+	type parsed struct {
+		name string
+		src  string
+		fset *token.FileSet
+		f    *ast.File
+	}
+	var good []parsed
+	callbackTypes := map[string]bool{}
+	exportedTypes := map[string]bool{}
 	for _, name := range names {
-		if !strings.HasSuffix(name, ".gno") || IsTestFile(name) {
-			continue
-		}
 		src := files[name]
-		for _, m := range AddrRe.FindAllStringIndex(src, -1) {
-			a := src[m[0]:m[1]]
-			if _, ok := info.Addrs[a]; !ok {
-				info.Addrs[a] = Loc{name, 1 + strings.Count(src[:m[0]], "\n")}
-			}
-		}
 		fset := token.NewFileSet()
 		f, err := parser.ParseFile(fset, name, src, parser.SkipObjectResolution)
 		if err != nil {
-			info.Unparsed = append(info.Unparsed, name)
-			scanFallback(info, name, src)
+			sh.Unparsed = append(sh.Unparsed, name)
+			scanFallback(sh, name, src)
 			continue
 		}
-		extractFile(info, fset, f, name, src)
+		good = append(good, parsed{name, src, fset, f})
+		for _, d := range f.Decls {
+			if gd, isGen := d.(*ast.GenDecl); isGen && gd.Tok == token.TYPE {
+				for _, s := range gd.Specs {
+					ts := s.(*ast.TypeSpec)
+					exportedTypes[ts.Name.Name] = ts.Name.IsExported()
+					switch ts.Type.(type) {
+					case *ast.FuncType, *ast.InterfaceType:
+						callbackTypes[ts.Name.Name] = true
+					}
+				}
+			}
+		}
 	}
-	return info
+	for _, p := range good {
+		extractFile(sh, p.fset, p.f, p.name, p.src, callbackTypes, exportedTypes)
+	}
+	return sh
 }
 
 // isRealmPath: realms live under /r/ (and the chain's /e/ ephemeral paths).
@@ -143,7 +233,7 @@ func isRealmPath(p string) bool {
 	return len(parts) > 1 && (parts[1] == "r" || parts[1] == "e")
 }
 
-func extractFile(info *Shape, fset *token.FileSet, f *ast.File, name, src string) {
+func extractFile(sh *Shape, fset *token.FileSet, f *ast.File, name, src string, callbackTypes, exportedTypes map[string]bool) {
 	text := func(n ast.Node) string {
 		if n == nil {
 			return ""
@@ -156,19 +246,32 @@ func extractFile(info *Shape, fset *token.FileSet, f *ast.File, name, src string
 	}
 	line := func(n ast.Node) int { return fset.Position(n.Pos()).Line }
 
+	imports := map[string]string{} // alias -> path
 	for _, imp := range f.Imports {
 		p := strings.Trim(imp.Path.Value, "\"`")
-		if _, ok := info.Imports[p]; !ok {
-			info.Imports[p] = Loc{name, line(imp)}
+		if _, seen := sh.Imports[p]; !seen {
+			sh.Imports[p] = Loc{File: name, Line: line(imp)}
 		}
+		alias := path.Base(p)
+		if imp.Name != nil {
+			alias = imp.Name.Name
+		} else if strings.HasPrefix(alias, "v") && len(alias) > 1 && strings.Trim(alias[1:], "0123456789") == "" {
+			// versioned path: gno.land/p/nt/avl/v0 is imported as avl
+			alias = path.Base(path.Dir(p))
+		}
+		imports[alias] = p
 	}
 
-	exportedTypes := map[string]bool{}
-	for _, d := range f.Decls {
-		if gd, ok := d.(*ast.GenDecl); ok && gd.Tok == token.TYPE {
-			for _, s := range gd.Specs {
-				ts := s.(*ast.TypeSpec)
-				exportedTypes[ts.Name.Name] = ts.Name.IsExported()
+	// Address literals: string literals only (never comments), noting those
+	// that only appear inside Render.
+	addLit := func(lit *ast.BasicLit, inRender bool) {
+		for _, a := range AddrRe.FindAllString(lit.Value, -1) {
+			loc, seen := sh.Addrs[a]
+			switch {
+			case !seen:
+				sh.Addrs[a] = Loc{File: name, Line: line(lit), RenderOnly: inRender}
+			case loc.RenderOnly && !inRender:
+				sh.Addrs[a] = Loc{File: name, Line: line(lit)}
 			}
 		}
 	}
@@ -176,6 +279,12 @@ func extractFile(info *Shape, fset *token.FileSet, f *ast.File, name, src string
 	for _, d := range f.Decls {
 		switch d := d.(type) {
 		case *ast.GenDecl:
+			ast.Inspect(d, func(n ast.Node) bool {
+				if lit, isLit := n.(*ast.BasicLit); isLit && lit.Kind == token.STRING {
+					addLit(lit, false)
+				}
+				return true
+			})
 			if d.Tok != token.CONST && d.Tok != token.VAR {
 				continue
 			}
@@ -191,32 +300,47 @@ func extractFile(info *Shape, fset *token.FileSet, f *ast.File, name, src string
 					}
 					v.Ref = isRefType(vs.Type) || (vs.Type == nil && i < len(vs.Values) && isRefExpr(vs.Values[i]))
 					if d.Tok == token.CONST {
-						info.Consts[n.Name] = v
+						sh.Consts[n.Name] = v
 					} else {
-						info.Vars[n.Name] = v
+						sh.Vars[n.Name] = v
 					}
 				}
 			}
 		case *ast.FuncDecl:
-			fn := &Func{Name: d.Name.Name, File: name, Line: line(d),
-				Calls: map[string]bool{}, Idents: map[string]bool{}, Addrs: map[string]bool{}, Assigns: map[string]bool{}}
+			fn := newFunc(d.Name.Name, name, line(d))
 			fn.Exported = d.Name.IsExported()
 			if d.Recv != nil && len(d.Recv.List) > 0 {
 				fn.Recv = recvName(d.Recv.List[0].Type)
-				fn.Exported = fn.Exported && exportedOrUnknown(exportedTypes, fn.Recv)
+				if e, known := exportedTypes[fn.Recv]; known {
+					fn.Exported = fn.Exported && e
+				} else {
+					fn.Exported = fn.Exported && ast.IsExported(fn.Recv)
+				}
 			}
 			fn.Key = fn.Name
-			if fn.Recv != "" {
+			switch {
+			case fn.Recv != "":
 				fn.Key = fn.Recv + "." + fn.Name
+			case fn.Name == "init":
+				// A package may have several init functions, one per file or more.
+				fn.Key = "init@" + name
+				for i := 2; sh.Funcs[fn.Key] != nil; i++ {
+					fn.Key = "init@" + name + "#" + itoa(i)
+				}
 			}
 			fn.Sig = sigText(d.Type, text)
 			if ps := d.Type.Params; ps != nil && len(ps.List) > 0 {
-				if id, ok := ps.List[0].Type.(*ast.Ident); ok && id.Name == "realm" {
+				if id, isId := ps.List[0].Type.(*ast.Ident); isId && id.Name == "realm" {
 					fn.Crossing = true
 				}
 				for _, p := range ps.List {
-					if _, ok := p.Type.(*ast.FuncType); ok {
+					switch t := p.Type.(type) {
+					case *ast.FuncType, *ast.InterfaceType:
 						fn.Callback = true
+					case *ast.Ident:
+						if callbackTypes[t.Name] {
+							fn.Callback = true
+						}
 					}
 				}
 			}
@@ -230,120 +354,146 @@ func extractFile(info *Shape, fset *token.FileSet, f *ast.File, name, src string
 				}
 			}
 			if d.Body != nil {
-				// Old-style realms mark a crossing function with crossing().
 				if len(d.Body.List) > 0 {
-					if es, ok := d.Body.List[0].(*ast.ExprStmt); ok {
-						if ce, ok := es.X.(*ast.CallExpr); ok {
-							if id, ok := ce.Fun.(*ast.Ident); ok && id.Name == "crossing" {
+					if es, isExpr := d.Body.List[0].(*ast.ExprStmt); isExpr {
+						if ce, isCall := es.X.(*ast.CallExpr); isCall {
+							if id, isId := ce.Fun.(*ast.Ident); isId && id.Name == "crossing" {
 								fn.Crossing = true
 							}
 						}
 					}
 				}
-				ast.Inspect(d.Body, func(n ast.Node) bool {
-					switch n := n.(type) {
-					case *ast.AssignStmt:
-						if n.Tok != token.DEFINE {
-							for _, l := range n.Lhs {
-								if r := rootIdent(l); r != "" {
-									fn.Assigns[r] = true
-								}
-							}
-						}
-					case *ast.IncDecStmt:
-						if r := rootIdent(n.X); r != "" {
-							fn.Assigns[r] = true
-						}
-					case *ast.IfStmt:
-						if c := guardOf(n); c != "" {
-							fn.Checks = append(fn.Checks, c)
-						}
-					case *ast.CallExpr:
-						switch fun := n.Fun.(type) {
-						case *ast.Ident:
-							fn.Calls[fun.Name] = true
-							if CheckCallRe.MatchString(fun.Name) {
-								fn.Checks = append(fn.Checks, fun.Name+"()")
-							}
-							if fun.Name == "delete" && len(n.Args) > 0 {
-								if r := rootIdent(n.Args[0]); r != "" {
-									fn.Assigns[r] = true
-								}
-							}
-						case *ast.SelectorExpr:
-							name := fun.Sel.Name
-							// A read-only banker only reads balances.
-							if name == "NewBanker" && len(n.Args) > 0 && strings.Contains(text(n.Args[0]), "Readonly") {
-								name = "NewBankerReadonly"
-							}
-							fn.Calls[name] = true
-							if x, ok := fun.X.(*ast.Ident); ok {
-								fn.Calls[x.Name+"."+name] = true
-							}
-							if CheckCallRe.MatchString(name) {
-								fn.Checks = append(fn.Checks, name+"()")
-							}
-							if mutatorRe.MatchString(fun.Sel.Name) {
-								if r := rootIdent(fun.X); r != "" {
-									fn.Assigns[r] = true
-								}
-							}
-						}
-					case *ast.Ident:
-						fn.Idents[n.Name] = true
-					case *ast.BasicLit:
-						if n.Kind == token.STRING {
-							for _, a := range AddrRe.FindAllString(n.Value, -1) {
-								fn.Addrs[a] = true
-							}
-						}
-					}
-					return true
-				})
+				readBody(fn, d.Body, imports, text, isRenderName(fn.Name), addLit)
 			}
-			info.Funcs[fn.Key] = fn
+			sh.Funcs[fn.Key] = fn
 		}
 	}
 }
 
-// CheckCallRe: calls that guard a function (assert/require/only helpers,
-// permission wrappers, authz helpers).
-var CheckCallRe = regexp.MustCompile(`(?i)^(assert\w*|only\w+|require\w*|check(owner|admin|auth|caller|role|access|permission|member)\w*|isusercall|isorigincall|withpermission|haspermission|checkpermission|doby\w+|doas\w+|authorize\w*|mustbe\w+)$`)
+// isRenderName: Render and its helpers (renderX) build page text only.
+func isRenderName(name string) bool {
+	return name == "Render" || strings.HasPrefix(name, "render")
+}
 
-// identityRe: words that mark a condition as being about who is calling.
-var identityRe = regexp.MustCompile(`(?i)^(caller|sender|signer|owner|owners|admin|admins|authority|operator|guardian|governor|council|member|members|minter|whitelist|allowlist|previous|previousrealm|origincaller|currentrealm|isuser|isusercall|isorigincall|author|creator|poster)$|owner|admin|perm|role|caller|authori`)
+func newFunc(name, file string, line int) *Func {
+	return &Func{Name: name, File: file, Line: line,
+		Calls: map[string]bool{}, Bare: map[string]bool{}, Recv1: map[string]bool{}, PkgCalls: map[string]string{},
+		Idents: map[string]bool{}, Addrs: map[string]bool{}, Assigns: map[string]bool{}, SetVals: map[string]string{}}
+}
 
-// refusalRe: an error or message that says the caller is not allowed.
-var refusalRe = regexp.MustCompile(`(?i)(unauthori|forbidden|notallowed|not allowed|permission|onlyowner|only the|access denied|notowner|not owner|notadmin)`)
-
-// guardOf returns a short name for an if-statement that refuses some callers:
-// its condition mentions who is calling, and its body panics or returns. The
-// name is the sorted identity words, so renaming a package (std -> runtime)
-// does not look like a removed check.
-func guardOf(n *ast.IfStmt) string {
-	words := map[string]bool{}
-	ast.Inspect(n.Cond, func(x ast.Node) bool {
-		switch t := x.(type) {
-		case *ast.Ident:
-			if identityRe.MatchString(t.Name) {
-				words[strings.ToLower(t.Name)] = true
+func readBody(fn *Func, body *ast.BlockStmt, imports map[string]string, text func(ast.Node) string, inRender bool, addLit func(*ast.BasicLit, bool)) {
+	ast.Inspect(body, func(n ast.Node) bool {
+		switch n := n.(type) {
+		case *ast.AssignStmt:
+			if n.Tok != token.DEFINE {
+				for i, l := range n.Lhs {
+					r := rootIdent(l)
+					if r == "" {
+						continue
+					}
+					fn.Assigns[r] = true
+					if n.Tok == token.ASSIGN && len(n.Lhs) == len(n.Rhs) {
+						fn.SetVals[text(l)] = normCode(text(n.Rhs[i]))
+					}
+				}
+			}
+		case *ast.IncDecStmt:
+			if r := rootIdent(n.X); r != "" {
+				fn.Assigns[r] = true
+			}
+		case *ast.IfStmt:
+			if g, isGuard := guardOf(n, text); isGuard {
+				fn.Guards = append(fn.Guards, g)
 			}
 		case *ast.SelectorExpr:
-			if identityRe.MatchString(t.Sel.Name) {
-				words[strings.ToLower(t.Sel.Name)] = true
+			// A coin function taken as a value (pay := b.SendCoins) moves coins too.
+			if coinNames[n.Sel.Name] {
+				fn.Calls[n.Sel.Name] = true
+				fn.CoinSites++
+			}
+		case *ast.CallExpr:
+			switch fun := n.Fun.(type) {
+			case *ast.Ident:
+				fn.Calls[fun.Name] = true
+				if _, imported := imports[fun.Name]; !imported {
+					fn.Bare[fun.Name] = true
+				}
+				if CheckCallRe.MatchString(fun.Name) {
+					fn.Guards = append(fn.Guards, Guard{Text: "call " + fun.Name, Words: fun.Name, Identity: true})
+				}
+				if fun.Name == "delete" && len(n.Args) > 0 {
+					if r := rootIdent(n.Args[0]); r != "" {
+						fn.Assigns[r] = true
+					}
+				}
+			case *ast.SelectorExpr:
+				name := fun.Sel.Name
+				// A read-only banker only reads balances.
+				if name == "NewBanker" && len(n.Args) > 0 && strings.Contains(text(n.Args[0]), "Readonly") {
+					name = "NewBankerReadonly"
+				}
+				fn.Calls[name] = true
+				switch x := fun.X.(type) {
+				case *ast.Ident:
+					fn.Calls[x.Name+"."+name] = true
+					if p, imported := imports[x.Name]; imported {
+						fn.PkgCalls[x.Name+"."+name] = p
+					} else {
+						fn.Recv1[name] = true
+					}
+				case *ast.CallExpr:
+					// getBanker().SendCoins(...)
+					fn.Recv1[name] = true
+				}
+				switch name {
+				case "OriginCaller":
+					fn.Origin = true
+				case "Previous", "PreviousRealm":
+					fn.Previous = true
+				}
+				if CheckCallRe.MatchString(name) {
+					fn.Guards = append(fn.Guards, Guard{Text: "call " + name, Words: name, Identity: true})
+				}
+				if mutatorRe.MatchString(name) {
+					if r := rootIdent(fun.X); r != "" {
+						fn.Assigns[r] = true
+					}
+				}
+			}
+		case *ast.Ident:
+			fn.Idents[n.Name] = true
+		case *ast.BasicLit:
+			if n.Kind == token.STRING {
+				for _, a := range AddrRe.FindAllString(n.Value, -1) {
+					fn.Addrs[a] = true
+				}
+				addLit(n, inRender)
 			}
 		}
 		return true
 	})
+}
+
+// guardOf recognises an if-statement that refuses some calls: its body
+// panics, or returns an error (not nil, not a plain false or zero). The
+// guard is about identity when its condition mentions who is calling, or its
+// refusal says so ("unauthorized").
+func guardOf(n *ast.IfStmt, text func(ast.Node) string) (Guard, bool) {
 	stops, refuses := false, false
 	ast.Inspect(n.Body, func(x ast.Node) bool {
 		switch t := x.(type) {
+		case *ast.FuncLit:
+			return false
 		case *ast.CallExpr:
-			if id, ok := t.Fun.(*ast.Ident); ok && id.Name == "panic" {
+			if id, isId := t.Fun.(*ast.Ident); isId && id.Name == "panic" {
 				stops = true
 			}
 		case *ast.ReturnStmt:
-			stops = true
+			for _, r := range t.Results {
+				if isErrorExpr(r) {
+					stops = true
+				}
+			}
 		case *ast.Ident:
 			if refusalRe.MatchString(t.Name) {
 				refuses = true
@@ -356,25 +506,82 @@ func guardOf(n *ast.IfStmt) string {
 		return true
 	})
 	if !stops {
-		return ""
+		return Guard{}, false
 	}
-	if len(words) == 0 {
-		if !refuses {
-			return ""
+	// `if err != nil { panic(err) }` only passes an earlier error on. With an
+	// init statement (if err := check(x); err != nil) the call is the check.
+	if n.Init == nil && !refuses && errPassRe.MatchString(text(n.Cond)) {
+		return Guard{}, false
+	}
+	// if err := x.SetUserRoles(u); err != nil: the call changes state, it does
+	// not decide whether the caller may go on.
+	if n.Init != nil && !refuses && errPassRe.MatchString(text(n.Cond)) {
+		if as, ok := n.Init.(*ast.AssignStmt); ok && len(as.Rhs) == 1 {
+			if ce, ok := as.Rhs[0].(*ast.CallExpr); ok {
+				name := ""
+				switch f := ce.Fun.(type) {
+				case *ast.Ident:
+					name = f.Name
+				case *ast.SelectorExpr:
+					name = f.Sel.Name
+				}
+				if mutatorRe.MatchString(name) {
+					return Guard{}, false
+				}
+			}
 		}
-		words["refusal"] = true
 	}
+	words := map[string]bool{}
+	identity := refuses
+	var cond ast.Node = n.Cond
+	condText := text(n.Cond)
+	if n.Init != nil {
+		cond = &ast.BlockStmt{List: []ast.Stmt{n.Init, &ast.ExprStmt{X: n.Cond}}}
+		condText = text(n.Init) + "; " + condText
+	}
+	ast.Inspect(cond, func(x ast.Node) bool {
+		switch t := x.(type) {
+		case *ast.Ident:
+			if !goWords[t.Name] && !qualRe.MatchString(t.Name+".") {
+				words[strings.ToLower(t.Name)] = true
+			}
+			if identityRe.MatchString(t.Name) {
+				identity = true
+			}
+		case *ast.SelectorExpr:
+			if identityRe.MatchString(t.Sel.Name) {
+				identity = true
+			}
+		}
+		return true
+	})
 	list := make([]string, 0, len(words))
 	for w := range words {
 		list = append(list, w)
 	}
 	sort.Strings(list)
-	return "if " + strings.Join(list, "/")
+	return Guard{Text: "if " + normCode(condText), Words: strings.Join(list, ","), Identity: identity}, true
 }
 
-// mutatorRe: method names that usually change the receiver (avl.Tree.Set,
-// list.Append, ...).
-var mutatorRe = regexp.MustCompile(`^(Set|Remove|Delete|Append|Push|Pop|Insert|Put|Clear|Add|Inc|Dec|Store|Update|Replace)\w*$`)
+// isErrorExpr: a returned value that reads as an error, not a plain value.
+func isErrorExpr(e ast.Expr) bool {
+	switch t := e.(type) {
+	case *ast.Ident:
+		return strings.HasPrefix(t.Name, "Err") || (strings.HasPrefix(t.Name, "err") && t.Name != "err")
+	case *ast.SelectorExpr:
+		return strings.HasPrefix(t.Sel.Name, "Err")
+	case *ast.CallExpr:
+		name := ""
+		switch f := t.Fun.(type) {
+		case *ast.Ident:
+			name = f.Name
+		case *ast.SelectorExpr:
+			name = f.Sel.Name
+		}
+		return name == "New" || strings.Contains(name, "Err")
+	}
+	return false
+}
 
 // rootIdent returns the variable at the root of x, x.f, x[k], *x, (x).
 func rootIdent(e ast.Expr) string {
@@ -397,14 +604,6 @@ func rootIdent(e ast.Expr) string {
 			return ""
 		}
 	}
-}
-
-func exportedOrUnknown(types map[string]bool, name string) bool {
-	if e, ok := types[name]; ok {
-		return e
-	}
-	// Type declared in another file of the package: judge by its name.
-	return ast.IsExported(name)
 }
 
 func recvName(e ast.Expr) string {
@@ -446,11 +645,11 @@ func isRefExpr(e ast.Expr) bool {
 	case *ast.CompositeLit:
 		return isRefType(t.Type)
 	case *ast.CallExpr:
-		if id, ok := t.Fun.(*ast.Ident); ok && (id.Name == "new" || id.Name == "make") {
+		if id, isId := t.Fun.(*ast.Ident); isId && (id.Name == "new" || id.Name == "make") {
 			return true
 		}
 		// Constructor convention: avl.NewTree(), grc20.NewToken(...) return pointers.
-		if sel, ok := t.Fun.(*ast.SelectorExpr); ok && strings.HasPrefix(sel.Sel.Name, "New") {
+		if sel, isSel := t.Fun.(*ast.SelectorExpr); isSel && strings.HasPrefix(sel.Sel.Name, "New") {
 			return true
 		}
 	}
@@ -471,7 +670,7 @@ func sigText(ft *ast.FuncType, text func(ast.Node) string) string {
 				n = 1
 			}
 			for i := 0; i < n; i++ {
-				out = append(out, text(f.Type))
+				out = append(out, normCode(text(f.Type)))
 			}
 		}
 		return out
@@ -488,6 +687,18 @@ func sigText(ft *ast.FuncType, text func(ast.Node) string) string {
 	return s
 }
 
+func itoa(i int) string {
+	if i == 0 {
+		return "0"
+	}
+	var b []byte
+	for i > 0 {
+		b = append([]byte{byte('0' + i%10)}, b...)
+		i /= 10
+	}
+	return string(b)
+}
+
 // The fallback scanner reads function headers and bodies from raw text for
 // files the Go parser rejects (for example Gno 0.10's `mut` qualifiers). It is
 // less precise, and findings from it say so.
@@ -496,16 +707,23 @@ var (
 	importRe   = regexp.MustCompile(`"([\w./-]+)"`)
 	callRe     = regexp.MustCompile(`\b(?:(\w+)\.)?(\w+)\s*\(`)
 	identRe    = regexp.MustCompile(`\b[A-Za-z_]\w*\b`)
-	ifGuardRe  = regexp.MustCompile(`\bif\s+([^{\n]+)\{[^}]*\b(?:panic\(|return\b)`)
-	assignRe   = regexp.MustCompile(`(?m)(?:^|[;{\s])([A-Za-z_]\w*)(?:\.\w+|\[[^\]\n]*\])*\s*(?:[-+*/%&|^]|<<|>>)?=[^=]|(?:^|[;{\s])([A-Za-z_]\w*)(?:\.\w+|\[[^\]\n]*\])*\s*(?:\+\+|--)`)
-	constRe    = regexp.MustCompile(`(?m)^\s*(?:const\s+)?([A-Za-z_]\w*)\s*(?:[\w.\[\]*]+\s*)?=\s*(.+?)\s*(?://.*)?$`)
+	ifGuardRe  = regexp.MustCompile(`\bif\s+([^{\n]+)\{([^}]*)\}`)
+	assignRe   = regexp.MustCompile(`(?m)(?:^|[;{\s])([A-Za-z_][\w.]*(?:\[[^\]\n]*\])*)\s*(?:[-+*/%&|^]|<<|>>)?=[^=]\s*([^\n;]*)|(?:^|[;{\s])([A-Za-z_]\w*)(?:\.\w+|\[[^\]\n]*\])*\s*(?:\+\+|--)`)
+	constRe    = regexp.MustCompile(`(?m)^\s*(?:const\s+|var\s+)?([A-Za-z_]\w*)\s*(?:[\w.\[\]*]+\s*)?=\s*(.+?)\s*(?://.*)?$`)
+	varNameRe  = regexp.MustCompile(`(?m)^\s*(?:var\s+)?([A-Za-z_]\w*)(?:\s*,\s*[A-Za-z_]\w*)*\s+[\w.\[\]*]`)
 )
 
-func scanFallback(info *Shape, name, src string) {
+func scanFallback(sh *Shape, name, src string) {
 	clean := stripComments(src)
 	lineOf := func(off int) int { return 1 + strings.Count(clean[:off], "\n") }
 
-	// imports: single line or block
+	for _, m := range AddrRe.FindAllStringIndex(clean, -1) {
+		a := clean[m[0]:m[1]]
+		if _, seen := sh.Addrs[a]; !seen {
+			sh.Addrs[a] = Loc{File: name, Line: lineOf(m[0])}
+		}
+	}
+	imports := map[string]string{}
 	if i := strings.Index(clean, "import"); i >= 0 {
 		seg := clean[i:]
 		end := len(seg)
@@ -514,26 +732,39 @@ func scanFallback(info *Shape, name, src string) {
 		}
 		for _, m := range importRe.FindAllStringSubmatchIndex(seg[:end], -1) {
 			p := seg[m[2]:m[3]]
-			if strings.Contains(p, "/") || !strings.Contains(p, " ") {
-				if _, ok := info.Imports[p]; !ok {
-					info.Imports[p] = Loc{name, lineOf(i + m[0])}
-				}
+			if _, seen := sh.Imports[p]; !seen {
+				sh.Imports[p] = Loc{File: name, Line: lineOf(i + m[0])}
 			}
+			imports[path.Base(p)] = p
 		}
 	}
-	// top-level const blocks
 	for _, blk := range topBlocks(clean, "const") {
 		for _, m := range constRe.FindAllStringSubmatch(blk, -1) {
 			if m[1] == "const" {
 				continue
 			}
-			info.Consts[m[1]] = &Value{Name: m[1], Text: strings.Join(strings.Fields(m[2]), " "),
+			sh.Consts[m[1]] = &Value{Name: m[1], Text: strings.Join(strings.Fields(m[2]), " "),
 				Exported: ast.IsExported(m[1]), File: name}
 		}
 	}
+	for _, blk := range topBlocks(clean, "var") {
+		for _, m := range constRe.FindAllStringSubmatch(blk, -1) {
+			if m[1] == "var" {
+				continue
+			}
+			v := &Value{Name: m[1], Text: strings.Join(strings.Fields(m[2]), " "), Exported: ast.IsExported(m[1]), File: name}
+			t := strings.TrimSpace(m[2])
+			v.Ref = strings.Contains(t, ".New") || strings.HasPrefix(t, "&") || strings.HasPrefix(t, "make(") || strings.HasPrefix(t, "map[")
+			sh.Vars[m[1]] = v
+		}
+		for _, m := range varNameRe.FindAllStringSubmatch(blk, -1) {
+			if _, seen := sh.Vars[m[1]]; !seen && m[1] != "var" {
+				sh.Vars[m[1]] = &Value{Name: m[1], Exported: ast.IsExported(m[1]), File: name}
+			}
+		}
+	}
 
-	heads := funcHeadRe.FindAllStringSubmatchIndex(clean, -1)
-	for _, h := range heads {
+	for _, h := range funcHeadRe.FindAllStringSubmatchIndex(clean, -1) {
 		recv := ""
 		if h[4] >= 0 {
 			recv = clean[h[4]:h[5]]
@@ -556,17 +787,23 @@ func scanFallback(info *Shape, name, src string) {
 			bodyEnd = len(clean) - 1
 		}
 		body := clean[bodyStart : bodyEnd+1]
-		fn := &Func{Name: fname, Recv: recv, File: name, Line: lineOf(h[0]), Approx: true,
-			Calls: map[string]bool{}, Idents: map[string]bool{}, Addrs: map[string]bool{}, Assigns: map[string]bool{}}
+		fn := newFunc(fname, name, lineOf(h[0]))
+		fn.Recv, fn.Approx = recv, true
 		fn.Exported = ast.IsExported(fname) && (recv == "" || ast.IsExported(recv))
 		fn.Key = fname
-		if recv != "" {
+		switch {
+		case recv != "":
 			fn.Key = recv + "." + fname
+		case fname == "init":
+			fn.Key = "init@" + name
+			for i := 2; sh.Funcs[fn.Key] != nil; i++ {
+				fn.Key = "init@" + name + "#" + itoa(i)
+			}
 		}
 		firstParam := strings.TrimSpace(strings.SplitN(params, ",", 2)[0])
 		fs := strings.Fields(firstParam)
 		fn.Crossing = len(fs) > 0 && fs[len(fs)-1] == "realm" || strings.Contains(body[:min(len(body), 40)], "crossing()")
-		fn.Callback = strings.Contains(params, "func(")
+		fn.Callback = strings.Contains(params, "func(") || strings.Contains(params, "interface")
 		fn.ReturnRef = strings.HasPrefix(strings.TrimPrefix(results, "("), "*") || strings.Contains(results, " *") ||
 			strings.Contains(results, "map[")
 		fn.Sig = "(" + strings.Join(strings.Fields(params), " ") + ")"
@@ -574,54 +811,81 @@ func scanFallback(info *Shape, name, src string) {
 			fn.Sig += " " + strings.Join(strings.Fields(results), " ")
 		}
 		for _, m := range callRe.FindAllStringSubmatch(body, -1) {
-			if m[2] == "NewBanker" && strings.Contains(body, "BankerTypeReadonly") && !strings.Contains(body, "BankerTypeRealmSend") && !strings.Contains(body, "BankerTypeRealmIssue") && !strings.Contains(body, "BankerTypeOriginSend") {
-				m[2] = "NewBankerReadonly"
+			c := m[2]
+			if c == "NewBanker" && strings.Contains(body, "BankerTypeReadonly") && !strings.Contains(body, "BankerTypeRealmSend") && !strings.Contains(body, "BankerTypeRealmIssue") && !strings.Contains(body, "BankerTypeOriginSend") {
+				c = "NewBankerReadonly"
 			}
-			fn.Calls[m[2]] = true
+			fn.Calls[c] = true
 			if m[1] != "" {
-				fn.Calls[m[1]+"."+m[2]] = true
+				fn.Calls[m[1]+"."+c] = true
+				if p, imported := imports[m[1]]; imported {
+					fn.PkgCalls[m[1]+"."+c] = p
+				} else {
+					fn.Recv1[c] = true
+				}
+				if mutatorRe.MatchString(c) {
+					fn.Assigns[m[1]] = true
+				}
+			} else {
+				fn.Bare[c] = true
+			}
+			if CheckCallRe.MatchString(c) {
+				fn.Guards = append(fn.Guards, Guard{Text: "call " + c, Words: c, Identity: true})
+			}
+			switch c {
+			case "OriginCaller":
+				fn.Origin = true
+			case "Previous", "PreviousRealm":
+				fn.Previous = true
+			}
+		}
+		for cn := range coinNames {
+			if k := strings.Count(body, "."+cn); k > 0 {
+				fn.Calls[cn] = true
+				fn.CoinSites += k
 			}
 		}
 		for _, id := range identRe.FindAllString(body, -1) {
 			fn.Idents[id] = true
 		}
-		for _, m := range assignRe.FindAllStringSubmatch(body, -1) {
-			if m[1] != "" {
-				fn.Assigns[m[1]] = true
-			} else if m[2] != "" {
-				fn.Assigns[m[2]] = true
-			}
-		}
-		for _, m := range callRe.FindAllStringSubmatch(body, -1) {
-			if m[1] != "" && mutatorRe.MatchString(m[2]) {
-				fn.Assigns[m[1]] = true
-			}
-		}
 		for _, a := range AddrRe.FindAllString(body, -1) {
 			fn.Addrs[a] = true
 		}
-		for _, m := range callRe.FindAllStringSubmatch(body, -1) {
-			if CheckCallRe.MatchString(m[2]) {
-				fn.Checks = append(fn.Checks, m[2]+"()")
+		for _, m := range assignRe.FindAllStringSubmatch(body, -1) {
+			switch {
+			case m[1] != "":
+				root := m[1]
+				if i := strings.IndexAny(root, ".["); i >= 0 {
+					root = root[:i]
+				}
+				fn.Assigns[root] = true
+				fn.SetVals[m[1]] = normCode(m[2])
+			case m[3] != "":
+				fn.Assigns[m[3]] = true
 			}
 		}
 		for _, m := range ifGuardRe.FindAllStringSubmatch(body, -1) {
+			if !strings.Contains(m[2], "panic(") && !errReturnRe.MatchString(m[2]) {
+				continue
+			}
 			words := map[string]bool{}
+			identity := refusalRe.MatchString(m[2])
 			for _, id := range identRe.FindAllString(m[1], -1) {
-				if identityRe.MatchString(id) {
+				if !goWords[id] {
 					words[strings.ToLower(id)] = true
 				}
-			}
-			if len(words) > 0 {
-				list := make([]string, 0, len(words))
-				for w := range words {
-					list = append(list, w)
+				if identityRe.MatchString(id) {
+					identity = true
 				}
-				sort.Strings(list)
-				fn.Checks = append(fn.Checks, "if "+strings.Join(list, "/"))
 			}
+			list := make([]string, 0, len(words))
+			for w := range words {
+				list = append(list, w)
+			}
+			sort.Strings(list)
+			fn.Guards = append(fn.Guards, Guard{Text: "if " + normCode(m[1]), Words: strings.Join(list, ","), Identity: identity})
 		}
-		info.Funcs[fn.Key] = fn
+		sh.Funcs[fn.Key] = fn
 	}
 }
 
@@ -705,5 +969,14 @@ func topBlocks(s, kw string) []string {
 			out = append(out, s[m[0]:m[0]+end])
 		}
 	}
+	return out
+}
+
+func sortedKeys[V any](m map[string]V) []string {
+	out := make([]string, 0, len(m))
+	for k := range m {
+		out = append(out, k)
+	}
+	sort.Strings(out)
 	return out
 }
