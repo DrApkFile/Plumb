@@ -1,0 +1,357 @@
+// Package source loads the files of a Gno package, either from a local
+// directory or from a gno.land node over RPC (the vm/qfile query that gnoweb's
+// $source view also uses).
+package source
+
+import (
+	"bytes"
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"net/http"
+	"net/url"
+	"os"
+	"path"
+	"path/filepath"
+	"sort"
+	"strings"
+	"time"
+)
+
+// Package is a set of files under one name.
+type Package struct {
+	// Name is what the user typed, cleaned: a package path or a directory.
+	Name string
+	// Path is the package path when known (from the chain, or from a local
+	// gnomod.toml); empty otherwise.
+	Path string
+	// Remote is true when the files came from a node.
+	Remote bool
+	Files  map[string]string
+}
+
+// FileNames returns the file names in sorted order.
+func (p *Package) FileNames() []string {
+	names := make([]string, 0, len(p.Files))
+	for n := range p.Files {
+		names = append(names, n)
+	}
+	sort.Strings(names)
+	return names
+}
+
+// Limits on what we read, so a hostile node or a wrong directory cannot make
+// the tool read gigabytes.
+const (
+	MaxFiles    = 500
+	MaxFileSize = 2 << 20 // 2 MiB, well above gno.land's own per-file limits
+	maxRPCBody  = 8 << 20
+)
+
+// IsLocal reports whether arg names something on disk. A path that exists is
+// local; so is anything starting with ".", "/" or "~".
+func IsLocal(arg string) bool {
+	if strings.HasPrefix(arg, ".") || strings.HasPrefix(arg, "/") || strings.HasPrefix(arg, "~") {
+		return true
+	}
+	if _, err := os.Stat(arg); err == nil {
+		return true
+	}
+	return false
+}
+
+// PkgPathFromArg turns what a user may paste into a package path:
+//
+//	gno.land/r/demo/foo          -> gno.land/r/demo/foo
+//	https://gno.land/r/demo/foo  -> gno.land/r/demo/foo
+//	https://gno.land/r/demo/foo$source&file=foo.gno -> gno.land/r/demo/foo
+//	r/demo/foo, /r/demo/foo      -> gno.land/r/demo/foo
+//
+// gnoweb serves every network's packages under paths that start /r/ or /p/,
+// while the package path itself always starts with the chain domain
+// (gno.land), so a URL from a testnet's gnoweb maps the same way. Pass domain
+// to use a chain domain other than gno.land.
+func PkgPathFromArg(arg, domain string) (string, error) {
+	if domain == "" {
+		domain = "gno.land"
+	}
+	s := strings.TrimSpace(arg)
+	if strings.HasPrefix(s, "http://") || strings.HasPrefix(s, "https://") {
+		u, err := url.Parse(s)
+		if err != nil {
+			return "", fmt.Errorf("cannot read %q as a URL: %w", arg, err)
+		}
+		// gnoweb puts $source, $help and the like in the path itself.
+		s = u.Path
+	}
+	// gnoweb's view selectors and the realm render argument come after $ and :
+	if i := strings.IndexAny(s, "$:?#"); i >= 0 {
+		s = s[:i]
+	}
+	s = strings.TrimSuffix(s, "/")
+	s = strings.TrimPrefix(s, "/")
+	switch {
+	case strings.HasPrefix(s, domain+"/"):
+	case strings.HasPrefix(s, "r/"), strings.HasPrefix(s, "p/"):
+		s = domain + "/" + s
+	default:
+		return "", fmt.Errorf("%q is not a local directory or a package path like %s/r/<namespace>/<name>", arg, domain)
+	}
+	if strings.Contains(s, "..") || strings.ContainsAny(s, " \t\n\\") {
+		return "", fmt.Errorf("%q is not a valid package path", arg)
+	}
+	return s, nil
+}
+
+// LoadDir reads the package files of a directory: .gno files, gnomod.toml,
+// README/LICENSE. It does not descend into subdirectories, because in Gno a
+// subdirectory is a different package.
+func LoadDir(dir string) (*Package, error) {
+	if strings.HasPrefix(dir, "~/") {
+		if home, err := os.UserHomeDir(); err == nil {
+			dir = filepath.Join(home, dir[2:])
+		}
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil, err
+	}
+	p := &Package{Name: filepath.Clean(dir), Files: map[string]string{}}
+	for _, e := range entries {
+		if e.IsDir() || !e.Type().IsRegular() && e.Type()&fs.ModeSymlink == 0 {
+			continue
+		}
+		name := e.Name()
+		if !IsPackageFile(name) {
+			continue
+		}
+		full := filepath.Join(dir, name)
+		info, err := os.Stat(full) // follows symlinks
+		if err != nil || !info.Mode().IsRegular() {
+			continue
+		}
+		if info.Size() > MaxFileSize {
+			return nil, fmt.Errorf("%s is larger than %d bytes", full, MaxFileSize)
+		}
+		b, err := os.ReadFile(full)
+		if err != nil {
+			return nil, err
+		}
+		p.Files[name] = string(b)
+		if len(p.Files) > MaxFiles {
+			return nil, fmt.Errorf("%s holds more than %d package files", dir, MaxFiles)
+		}
+	}
+	if len(p.Files) == 0 {
+		return nil, fmt.Errorf("%s holds no .gno files", dir)
+	}
+	if mod, ok := p.Files["gnomod.toml"]; ok {
+		p.Path = ModulePath(mod)
+	}
+	return p, nil
+}
+
+// IsPackageFile reports whether a file name belongs in a package listing.
+func IsPackageFile(name string) bool {
+	switch {
+	case strings.HasSuffix(name, ".gno"), name == "gnomod.toml", name == "gno.mod":
+		return true
+	case name == "README.md", name == "README", name == "LICENSE", name == "LICENSE.md":
+		return true
+	}
+	return false
+}
+
+// ModulePath reads `module = "..."` from gnomod.toml (or `module x` from the
+// older gno.mod format) without a TOML dependency.
+func ModulePath(mod string) string {
+	for _, line := range strings.Split(mod, "\n") {
+		line = strings.TrimSpace(line)
+		if !strings.HasPrefix(line, "module") {
+			continue
+		}
+		rest := strings.TrimSpace(strings.TrimPrefix(line, "module"))
+		rest = strings.TrimSpace(strings.TrimPrefix(rest, "="))
+		rest = strings.Trim(rest, `"' `)
+		if rest != "" {
+			return rest
+		}
+	}
+	return ""
+}
+
+// Creator reads the deployer address that the chain records in the
+// `[addpkg]` section of a deployed package's gnomod.toml.
+func Creator(mod string) string {
+	in := false
+	for _, line := range strings.Split(mod, "\n") {
+		line = strings.TrimSpace(line)
+		if strings.HasPrefix(line, "[") {
+			in = line == "[addpkg]"
+			continue
+		}
+		if in && strings.HasPrefix(line, "creator") {
+			rest := strings.TrimSpace(strings.TrimPrefix(line, "creator"))
+			rest = strings.TrimSpace(strings.TrimPrefix(rest, "="))
+			return strings.Trim(rest, `"' `)
+		}
+	}
+	return ""
+}
+
+// GnoVersion reads `gno = "0.9"` from gnomod.toml.
+func GnoVersion(mod string) string {
+	for _, line := range strings.Split(mod, "\n") {
+		line = strings.TrimSpace(line)
+		if strings.HasPrefix(line, "gno ") || strings.HasPrefix(line, "gno=") {
+			rest := strings.TrimSpace(strings.TrimPrefix(line, "gno"))
+			rest = strings.TrimSpace(strings.TrimPrefix(rest, "="))
+			return strings.Trim(rest, `"' `)
+		}
+	}
+	return ""
+}
+
+// Client reads packages from a gno.land node's JSON-RPC endpoint.
+type Client struct {
+	Remote string // e.g. https://rpc.gno.land:443
+	HTTP   *http.Client
+	Height int64 // 0 = latest
+}
+
+// ErrNotFound means the node has no package at that path.
+var ErrNotFound = errors.New("package not found")
+
+// Query runs one abci_query and returns the decoded Data bytes.
+func (c *Client) Query(ctx context.Context, qpath string, data []byte) ([]byte, error) {
+	params := map[string]any{"path": qpath, "data": base64.StdEncoding.EncodeToString(data)}
+	if c.Height > 0 {
+		params["height"] = fmt.Sprint(c.Height)
+	}
+	body, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": "tofauti", "method": "abci_query", "params": params})
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.Remote, bytes.NewReader(body))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	hc := c.HTTP
+	if hc == nil {
+		hc = &http.Client{Timeout: 30 * time.Second}
+	}
+	res, err := hc.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("cannot reach %s: %w", c.Remote, err)
+	}
+	defer res.Body.Close()
+	raw, err := io.ReadAll(io.LimitReader(res.Body, maxRPCBody+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(raw) > maxRPCBody {
+		return nil, fmt.Errorf("%s sent more than %d bytes", c.Remote, maxRPCBody)
+	}
+	if res.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("%s answered HTTP %d", c.Remote, res.StatusCode)
+	}
+	var out struct {
+		Error *struct {
+			Code    int    `json:"code"`
+			Message string `json:"message"`
+			Data    string `json:"data"`
+		} `json:"error"`
+		Result *struct {
+			Response struct {
+				ResponseBase struct {
+					Error json.RawMessage `json:"Error"`
+					Data  []byte          `json:"Data"`
+					Log   string          `json:"Log"`
+				} `json:"ResponseBase"`
+			} `json:"response"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return nil, fmt.Errorf("%s did not answer with JSON-RPC: %w", c.Remote, err)
+	}
+	if out.Error != nil {
+		return nil, fmt.Errorf("%s: %s %s", c.Remote, out.Error.Message, out.Error.Data)
+	}
+	if out.Result == nil {
+		return nil, fmt.Errorf("%s gave an empty answer", c.Remote)
+	}
+	rb := out.Result.Response.ResponseBase
+	// A failed query is still HTTP 200; the failure sits in ResponseBase.Error.
+	if len(rb.Error) > 0 && string(rb.Error) != "null" {
+		msg := rb.Log
+		if msg == "" {
+			msg = string(rb.Error)
+		}
+		if strings.Contains(msg, "not available") || strings.Contains(msg, "not found") ||
+			strings.Contains(string(rb.Error), "InvalidPackageError") || strings.Contains(string(rb.Error), "InvalidFileError") {
+			return nil, fmt.Errorf("%w: %s", ErrNotFound, firstLine(msg))
+		}
+		return nil, fmt.Errorf("query %s failed: %s", qpath, firstLine(msg))
+	}
+	return rb.Data, nil
+}
+
+func firstLine(s string) string {
+	s = strings.TrimSpace(s)
+	if i := strings.IndexByte(s, '\n'); i >= 0 {
+		return s[:i]
+	}
+	return s
+}
+
+// LoadRemote fetches every file of a package from the node.
+func (c *Client) LoadRemote(ctx context.Context, pkgPath string) (*Package, error) {
+	listing, err := c.Query(ctx, "vm/qfile", []byte(pkgPath))
+	if err != nil {
+		if errors.Is(err, ErrNotFound) {
+			return nil, fmt.Errorf("%s: no package at this path on %s", pkgPath, c.Remote)
+		}
+		return nil, err
+	}
+	p := &Package{Name: pkgPath, Path: pkgPath, Remote: true, Files: map[string]string{}}
+	for _, name := range strings.Split(strings.TrimSpace(string(listing)), "\n") {
+		name = strings.TrimSpace(name)
+		if name == "" {
+			continue
+		}
+		// File names come from the node: refuse anything that is not a plain
+		// file name, so output paths can never escape or mislead.
+		if name != path.Base(name) || strings.ContainsAny(name, "/\\\x00") || name == "." || name == ".." {
+			return nil, fmt.Errorf("%s listed a strange file name %q", c.Remote, name)
+		}
+		if len(p.Files) >= MaxFiles {
+			return nil, fmt.Errorf("%s lists more than %d files", pkgPath, MaxFiles)
+		}
+		body, err := c.Query(ctx, "vm/qfile", []byte(pkgPath+"/"+name))
+		if err != nil {
+			return nil, fmt.Errorf("%s/%s: %w", pkgPath, name, err)
+		}
+		if len(body) > MaxFileSize {
+			return nil, fmt.Errorf("%s/%s is larger than %d bytes", pkgPath, name, MaxFileSize)
+		}
+		p.Files[name] = string(body)
+	}
+	if len(p.Files) == 0 {
+		return nil, fmt.Errorf("%s has no files", pkgPath)
+	}
+	return p, nil
+}
+
+// Load reads arg as a local directory or a package path.
+func (c *Client) Load(ctx context.Context, arg, domain string) (*Package, error) {
+	if IsLocal(arg) {
+		return LoadDir(arg)
+	}
+	pp, err := PkgPathFromArg(arg, domain)
+	if err != nil {
+		return nil, err
+	}
+	return c.LoadRemote(ctx, pp)
+}

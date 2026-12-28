@@ -1,0 +1,108 @@
+package main
+
+import (
+	"bytes"
+	"encoding/json"
+	"os"
+	"strings"
+	"testing"
+)
+
+func runCLI(args ...string) (int, string, string) {
+	var out, errb bytes.Buffer
+	code := run(args, &out, &errb)
+	return code, out.String(), errb.String()
+}
+
+const v1, v2 = "../../testdata/vault/v1", "../../testdata/vault/v2"
+
+func TestCLI(t *testing.T) {
+	code, out, _ := runCLI(v1, v2)
+	if code != 0 || !strings.Contains(out, "What to read first: 4 high") {
+		t.Fatalf("plain run: code %d\n%s", code, out)
+	}
+	// flags after the positional arguments
+	if code, _, _ := runCLI(v1, v2, "-fail-on", "high"); code != exitFindings {
+		t.Fatalf("-fail-on high: code %d, want %d", code, exitFindings)
+	}
+	if code, _, _ := runCLI("-fail-on", "high", v1, v1); code != 0 {
+		t.Fatalf("same version with -fail-on: code %d", code)
+	}
+	code, out, _ = runCLI("-format", "json", "-summary", v1, v2)
+	var res struct {
+		Findings []struct{ Severity, Rule string }
+		Counts   map[string]int
+	}
+	if code != 0 || json.Unmarshal([]byte(out), &res) != nil || res.Counts["high"] != 4 {
+		t.Fatalf("json: code %d %v", code, res.Counts)
+	}
+	code, out, _ = runCLI("-format", "markdown", v1, v2)
+	if code != 0 || !strings.HasPrefix(out, "### tofauti:") {
+		t.Fatalf("markdown: %d %q", code, out[:40])
+	}
+}
+
+func TestCLIUsageErrors(t *testing.T) {
+	cases := [][]string{
+		{v1},
+		{v1, v2, v2},
+		{"-format", "xml", v1, v2},
+		{"-fail-on", "urgent", v1, v2},
+		{"-color", "pink", v1, v2},
+		{"-context", "-1", v1, v2},
+		{"-nosuchflag", v1, v2},
+	}
+	for _, c := range cases {
+		if code, _, errs := runCLI(c...); code != exitUsage || errs == "" {
+			t.Errorf("%v: code %d, stderr %q", c, code, errs)
+		}
+	}
+	if code, out, _ := runCLI("-h"); code != 0 || !strings.Contains(out, "Usage:") {
+		t.Errorf("-h: %d", code)
+	}
+	if code, out, _ := runCLI("-version"); code != 0 || !strings.HasPrefix(out, "tofauti ") {
+		t.Errorf("-version: %d %q", code, out)
+	}
+}
+
+func TestCLIErrors(t *testing.T) {
+	code, _, errs := runCLI("./does-not-exist", v2)
+	if code != exitError || !strings.Contains(errs, "old version") {
+		t.Errorf("missing dir: %d %q", code, errs)
+	}
+	code, _, errs = runCLI("-remote", "http://127.0.0.1:1", "-timeout", "2s", v1, "gno.land/r/demo/vault/v9")
+	if code != exitError || !strings.Contains(errs, "new version") {
+		t.Errorf("unreachable node: %d %q", code, errs)
+	}
+	code, _, errs = runCLI(v1, "not-a-path")
+	if code != exitError || !strings.Contains(errs, "not a local directory or a package path") {
+		t.Errorf("bad path: %d %q", code, errs)
+	}
+}
+
+func TestPlainHTTPWarning(t *testing.T) {
+	_, _, errs := runCLI("-remote", "http://203.0.113.9:26657", "-timeout", "1s", v1, "gno.land/r/x/y")
+	if !strings.Contains(errs, "plain http") {
+		t.Errorf("no plain-http warning: %q", errs)
+	}
+	_, _, errs = runCLI("-remote", "http://127.0.0.1:1", "-timeout", "1s", v1, "gno.land/r/x/y")
+	if strings.Contains(errs, "plain http") {
+		t.Errorf("warned for a local node: %q", errs)
+	}
+	if !isLoopback("http://localhost:26657") || isLoopback("http://gno.land") {
+		t.Error("isLoopback")
+	}
+}
+
+// TestLive runs against a real node when TOFAUTI_LIVE_RPC is set, for example
+// a local `gnoland start -lazy` (which loads the gno examples).
+func TestLive(t *testing.T) {
+	rpc := os.Getenv("TOFAUTI_LIVE_RPC")
+	if rpc == "" {
+		t.Skip("set TOFAUTI_LIVE_RPC to a node address to run")
+	}
+	code, out, errs := runCLI("-remote", rpc, "-summary", "gno.land/r/docs/minisocial/v1", "gno.land/r/docs/minisocial/v2")
+	if code != 0 || !strings.Contains(out, "New function: UpdatePost") || !strings.Contains(out, "(on chain)") {
+		t.Fatalf("live run: code %d\n%s\n%s", code, out, errs)
+	}
+}
