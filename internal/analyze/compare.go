@@ -76,6 +76,8 @@ const (
 	RuleApproximate   = "PL13" // file read by the fallback scanner
 	RuleCharge        = "PL16" // who is in charge (owner, admin, treasury) set differently
 	RuleOrigin        = "PL17" // caller now identified by OriginCaller
+	RuleMaths         = "PL18" // numbers, coin names or operators changed inside a function
+	RuleStoredWrite   = "PL19" // method that writes data other code can hold
 )
 
 var (
@@ -86,12 +88,30 @@ var (
 	// (Update, Change, Delete) are not on the list; Set counts only for
 	// settings that look like policy (SetFee, SetOwner), checked separately.
 	adminNameRe  = regexp.MustCompile(`(?i)^(withdraw|mint|burn|pause|unpause|upgrade|migrate|transferownership|drain|sweep|rescue|emergency|kill|destroy|halt|freeze|seize|confiscate|grant|revoke)|admin|owner|treasury|minter|operator|guardian`)
-	policyNameRe = regexp.MustCompile(`(?i)(fee|rate|ratio|cap|limit|min|max|threshold|delay|period|duration|timeout|wait|percent|bps|admin|owner|treasury|decimal|supply|price|collateral|liquidat|reward|interest|quorum|signer|addr|ceiling)`)
+	policyNameRe = regexp.MustCompile(`(?i)(fee|rate|ratio|cap|limit|min|max|threshold|delay|period|duration|timeout|wait|percent|bps|admin|owner|treasury|decimal|supply|price|collateral|liquidat|reward|interest|quorum|signer|addr|ceiling|denom)`)
 	// chargeRe: variables that decide who is in charge or where money goes.
 	chargeRe = regexp.MustCompile(`(?i)(owner|admin|treasury|authority|operator|guardian|minter|signer|council|governor|feecollector|beneficiary|recipient|payee|boss|manager|controller)`)
 	// moneyCallRe: calls into another package that read as paying.
 	moneyCallRe = regexp.MustCompile(`(?i)^(pay|payout|send|transfer|withdraw|refund|disburse|spend|mint|burn|approve|sweep|drain|distribute|airdrop)`)
 )
+
+// chargeWhy reports why name decides who is in charge, in either version.
+func chargeWhy(old, new *Shape, name string) string {
+	if w := new.Charge(name); w != "" {
+		return w
+	}
+	return old.Charge(name)
+}
+
+// writesCharge returns a package variable in charge that fn assigns.
+func writesCharge(sh *Shape, fn *Func) string {
+	for _, v := range sortedKeys(fn.Assigns) {
+		if _, pkg := sh.Vars[v]; pkg && sh.Charge(v) != "" {
+			return v
+		}
+	}
+	return ""
+}
 
 func anyCall(fn *Func, names []string) string {
 	for _, n := range names {
@@ -102,46 +122,95 @@ func anyCall(fn *Func, names []string) string {
 	return ""
 }
 
-// walk visits fn and the functions of the same package it calls, breadth
-// first and up to four levels down. It follows plain calls f(...) and method
-// calls on a local name or a call result (x.M(), get().M()); it does not
-// follow calls through a field (a.b.M()) or into imported packages, because
-// those cannot be resolved without types. Each function is visited once, at
-// its shallowest depth, so the result does not depend on map order.
-func walk(sh *Shape, fn *Func, visit func(f *Func, depth int)) {
+// walk visits fn and the functions it calls, breadth first and up to four
+// levels down. Inside the package it follows plain calls f(...) and method
+// calls on a local name or a call result (x.M(), get().M()). When the
+// package's imports were read (Shape.Ext), it also follows calls into them,
+// one package deep: alias.F(...) and methods on package variables built
+// from an imported package (owner.AssertOwned() where owner =
+// ownable.New(...)). It does not follow calls through a field (a.b.M()).
+// Each function is visited once, at its shallowest depth, so the result does
+// not depend on map order. in is the package the visited function is from.
+func walk(sh *Shape, fn *Func, visit func(f *Func, depth int, in *Shape)) {
 	if fn == nil {
 		return
 	}
+	type item struct {
+		f  *Func
+		in *Shape
+	}
 	seen := map[*Func]bool{fn: true}
-	level := []*Func{fn}
+	level := []item{{fn, sh}}
 	for depth := 0; depth <= 4 && len(level) > 0; depth++ {
-		var next []*Func
-		for _, f := range level {
-			visit(f, depth)
-			if sh == nil {
+		var next []item
+		for _, it := range level {
+			f, in := it.f, it.in
+			visit(f, depth, in)
+			if in == nil {
 				continue
 			}
-			add := func(g *Func) {
-				if !seen[g] {
+			add := func(g *Func, gin *Shape) {
+				if g != nil && !seen[g] {
 					seen[g] = true
-					next = append(next, g)
+					next = append(next, item{g, gin})
 				}
 			}
 			for _, name := range sortedKeys(f.Bare) {
-				if g, ok := sh.Funcs[name]; ok && g.Recv == "" {
-					add(g)
+				if g, ok := in.Funcs[name]; ok && g.Recv == "" {
+					add(g, in)
 				}
 			}
 			for _, name := range sortedKeys(f.Recv1) {
-				for _, g := range sh.byName()[name] {
+				for _, g := range in.byName()[name] {
 					if g.Recv != "" {
-						add(g)
+						add(g, in)
+					}
+				}
+			}
+			if in != sh || sh.Ext == nil {
+				continue // imports of imports are not read
+			}
+			for _, c := range sortedKeys(f.PkgCalls) {
+				ext := sh.Ext[f.PkgCalls[c]]
+				if ext == nil {
+					continue
+				}
+				if g, ok := ext.Funcs[c[strings.LastIndexByte(c, '.')+1:]]; ok && g.Recv == "" && g.Exported {
+					add(g, ext)
+				}
+			}
+			for _, rc := range sortedKeys(f.RecvCalls) {
+				dot := strings.IndexByte(rc, '.')
+				ext := sh.extOfVar(rc[:dot])
+				if ext == nil {
+					continue
+				}
+				for _, g := range ext.byName()[rc[dot+1:]] {
+					if g.Recv != "" && g.Exported {
+						add(g, ext)
 					}
 				}
 			}
 		}
 		level = next
 	}
+}
+
+var aliasUseRe = regexp.MustCompile(`\b([A-Za-z_]\w*)\.`)
+
+// extOfVar returns the read imported package that a package variable's type
+// or initialiser comes from (var owner = ownable.New(...)), or nil.
+func (sh *Shape) extOfVar(name string) *Shape {
+	v := sh.Vars[name]
+	if v == nil || sh.Ext == nil {
+		return nil
+	}
+	for _, m := range aliasUseRe.FindAllStringSubmatch(v.Type+" "+v.Text, -1) {
+		if p, ok := sh.Aliases[m[1]]; ok && sh.Ext[p] != nil {
+			return sh.Ext[p]
+		}
+	}
+	return nil
 }
 
 // guardsDeep lists fn's guards plus those of the helpers it calls.
@@ -152,7 +221,12 @@ func guardsDeep(sh *Shape, fn *Func) []Guard {
 		}
 	}
 	var out []Guard
-	walk(sh, fn, func(f *Func, _ int) { out = append(out, f.Guards...) })
+	walk(sh, fn, func(f *Func, _ int, in *Shape) {
+		for _, g := range f.Guards {
+			g.Ext = in != sh
+			out = append(out, g)
+		}
+	})
 	if sh != nil {
 		if sh.memoGuards == nil {
 			sh.memoGuards = map[*Func][]Guard{}
@@ -177,13 +251,15 @@ func reaches(sh *Shape, fn *Func, names []string) (call, via string) {
 			sh.memoReach[k] = [2]string{call, via}
 		}()
 	}
-	walk(sh, fn, func(f *Func, depth int) {
+	walk(sh, fn, func(f *Func, depth int, in *Shape) {
 		if call != "" {
 			return
 		}
 		if c := anyCall(f, names); c != "" {
 			call = c
-			if depth > 0 {
+			if in != sh && in != nil {
+				via = in.Path + "." + f.Key
+			} else if depth > 0 {
 				via = f.Key
 			}
 		}
@@ -320,8 +396,11 @@ func Compare(old, new *Shape) []Finding {
 			continue
 		}
 		sev := Low
-		if policyNameRe.MatchString(k) || chargeRe.MatchString(k) {
+		if policyNameRe.MatchString(k) || chargeWhy(old, new, k) != "" {
 			sev = Medium
+		}
+		if w := chargeWhy(old, new, k); w != "" && w != "name" && realm {
+			sev = High
 		}
 		add(Finding{Severity: sev, Rule: RuleConstChanged, File: n.File, Line: n.Line,
 			Title:  "Constant changed: " + k,
@@ -330,14 +409,18 @@ func Compare(old, new *Shape) []Finding {
 	// package variables: starting value changes and newly exposed state
 	for _, k := range sortedKeys(new.Vars) {
 		o, n := old.Vars[k], new.Vars[k]
-		if o != nil && normCode(o.Text) != normCode(n.Text) && n.Text != "" && (policyNameRe.MatchString(k) || chargeRe.MatchString(k)) && (isLiteralish(o.Text) || isLiteralish(n.Text)) {
+		why := chargeWhy(old, new, k)
+		if o != nil && normCode(o.Text) != normCode(n.Text) && n.Text != "" && (policyNameRe.MatchString(k) || why != "") && (isLiteralish(o.Text) || isLiteralish(n.Text)) {
 			sev := Medium
-			if chargeRe.MatchString(k) && realm {
+			if why != "" && realm {
 				sev = High
 			}
+			detail := fmt.Sprintf("%s started as %s and now starts as %s.", k, clip(orEmpty(o.Text)), clip(orEmpty(n.Text)))
+			if why != "" && why != "name" {
+				detail += " It decides who is in charge: it is " + why + "."
+			}
 			add(Finding{Severity: sev, Rule: RuleConstChanged, File: n.File, Line: n.Line,
-				Title:  "Starting value changed: " + k,
-				Detail: fmt.Sprintf("%s started as %s and now starts as %s.", k, clip(orEmpty(o.Text)), clip(orEmpty(n.Text)))})
+				Title: "Starting value changed: " + k, Detail: detail})
 		}
 		if realm && n.Exported && n.Ref && !isErrorVar(n) && (o == nil || !o.Exported || !o.Ref) {
 			add(Finding{Severity: Medium, Rule: RuleExposedState, File: n.File, Line: n.Line,
@@ -384,6 +467,8 @@ func newFunction(add func(Finding), realm bool, k string, n *Func, sh *Shape) {
 			sev, why = High, why+" It moves coins ("+c+viaText(via)+")."
 		} else if c, via := reaches(sh, n, tokenCalls); c != "" {
 			sev, why = High, why+" It moves tokens ("+c+viaText(via)+")."
+		} else if v := writesCharge(sh, n); v != "" {
+			sev, why = High, why+" It changes "+v+", which decides who is in charge ("+chargeText(sh, v)+")."
 		} else if isAdminName(n.Name) {
 			sev, why = High, why+" Its name suggests an admin or money action."
 		}
@@ -394,6 +479,9 @@ func newFunction(add func(Finding), realm bool, k string, n *Func, sh *Shape) {
 	add(Finding{Severity: sev, Rule: RuleNewEntry, Func: k, File: n.File, Line: n.Line, Approx: n.Approx,
 		Title:  "New function: " + k,
 		Detail: fmt.Sprintf("%s is new and %s.%s Signature: %s", k, kindOf(sh, n), why, n.Sig)})
+	if realm {
+		storedWrite(add, k, nil, n, sh)
+	}
 	if n.Callback && realm && n.Crossing {
 		add(Finding{Severity: Medium, Rule: RuleCallback, Func: k, File: n.File, Line: n.Line, Approx: n.Approx,
 			Title:  "Takes a function or interface from the caller: " + k,
@@ -403,6 +491,140 @@ func newFunction(add func(Finding), realm bool, k string, n *Func, sh *Shape) {
 		add(Finding{Severity: Medium, Rule: RuleExposedState, Func: k, File: n.File, Line: n.Line, Approx: n.Approx,
 			Title:  "Returns a pointer or map: " + k,
 			Detail: "If this hands out the realm's own stored data, other code may be able to change it. Check that it returns a copy."})
+	}
+}
+
+func chargeText(sh *Shape, v string) string {
+	if w := sh.Charge(v); w != "name" {
+		return "it is " + w
+	}
+	return "by its name"
+}
+
+// storedWrite reports a method that writes its receiver, on a type whose
+// values live in the realm's state or are handed to other code. Gno runs a
+// method declared in a realm with that realm's authority (and a /p/ method
+// with the authority of the realm that owns the receiver), so anyone holding
+// such a value can change it through the method, crossing or not.
+func storedWrite(add func(Finding), k string, o, n *Func, sh *Shape) {
+	if n.Recv == "" || !n.RecvPtr || n.RecvVar == "" || !n.Exported || n.Crossing || !n.Assigns[n.RecvVar] {
+		return
+	}
+	if o != nil && o.RecvVar != "" && o.Assigns[o.RecvVar] {
+		return
+	}
+	sev, where := Medium, "values of "+n.Recv+" are kept in the realm's state"
+	switch {
+	case sh.handedOut[n.Recv]:
+		sev, where = High, "values of "+n.Recv+" are handed out (an exported function or variable gives them to other code)"
+	case sh.stored[n.Recv]:
+	default:
+		return
+	}
+	what := "is new and"
+	if o != nil {
+		what = "now"
+	}
+	add(Finding{Severity: sev, Rule: RuleStoredWrite, Func: k, File: n.File, Line: n.Line, Approx: n.Approx,
+		Title:  "Method changes stored data: " + k,
+		Detail: fmt.Sprintf("%s %s changes the %s it is called on, without taking `cur realm`, and %s. Code that holds one can call it, and it runs with this realm's authority. Check who can reach these values and what the method lets them change.", k, what, n.Recv, where)})
+}
+
+// maths reports numbers, coin denominations and operators that changed
+// inside a function (outside its checks, which PL06 compares), so a fee
+// going from 1% to 10% or a + becoming a - is pointed out.
+func maths(add func(Finding), realm bool, k string, o, n *Func, oldS, newS *Shape, approx bool) {
+	if isRenderName(n.Name) || o.Approx || n.Approx {
+		return
+	}
+	numLost, numGot := bagDiff(o.Nums, n.Nums)
+	denLost, denGot := bagDiff(o.Denoms, n.Denoms)
+	opLost, opGot := bagDiff(o.Ops, n.Ops)
+	// Operators added or removed with new or deleted code are expected; an
+	// operator swapped for another (+ became -) is not.
+	if len(numLost)+len(numGot)+len(denLost)+len(denGot) == 0 && (len(opLost) == 0 || len(opGot) == 0) {
+		return
+	}
+	if len(numLost)+len(numGot)+len(denLost)+len(denGot)+len(opLost)+len(opGot) == 0 {
+		return
+	}
+	pays := func(sh *Shape, f *Func) bool {
+		c, _ := reaches(sh, f, coinCalls)
+		t, _ := reaches(sh, f, tokenCalls)
+		return c != "" || t != ""
+	}
+	money := pays(oldS, o) || pays(newS, n)
+	policy := false
+	for v := range n.Assigns {
+		if _, pkg := newS.Vars[v]; pkg && (policyNameRe.MatchString(v) || newS.Charge(v) != "") {
+			policy = true
+		}
+	}
+	sev := Low
+	why := ""
+	switch {
+	case !realm:
+	case (len(denLost) > 0 || len(denGot) > 0) && money:
+		sev, why = High, " It moves funds, and the coin it names changed."
+		if !isEntry(n) && !n.Crossing {
+			sev = Medium
+		}
+	case money:
+		sev, why = Medium, " It moves funds, so a changed number or operator can change an amount."
+	case policy:
+		sev, why = Medium, " It sets a fee, limit or who is in charge."
+	}
+	var parts []string
+	if s := change(numLost, numGot); s != "" {
+		parts = append(parts, "numbers "+s)
+	}
+	if s := change(denLost, denGot); s != "" {
+		parts = append(parts, "coin names "+s)
+	}
+	if s := change(opLost, opGot); s != "" {
+		parts = append(parts, "operators "+s)
+	}
+	add(Finding{Severity: sev, Rule: RuleMaths, Func: k, File: n.File, Line: n.Line, Approx: approx,
+		Title:  "Numbers or maths changed: " + k,
+		Detail: clip(strings.Join(parts, "; ")) + "." + why + " Read the lines in the diff."})
+}
+
+// bagDiff compares two multisets: what the first has more of, and what the
+// second has more of, each repeated by the difference, sorted.
+func bagDiff(a, b map[string]int) (lost, got []string) {
+	for _, k := range unionKeys(a, b) {
+		for i := b[k]; i < a[k]; i++ {
+			lost = append(lost, k)
+		}
+		for i := a[k]; i < b[k]; i++ {
+			got = append(got, k)
+		}
+	}
+	return
+}
+
+func change(lost, got []string) string {
+	// Show operators readably.
+	for _, l := range [][]string{lost, got} {
+		for i, x := range l {
+			l[i] = "`" + x + "`"
+		}
+	}
+	q := func(l []string) string {
+		if len(l) > 6 {
+			return strings.Join(l[:6], ", ") + fmt.Sprintf(" and %d more", len(l)-6)
+		}
+		return strings.Join(l, ", ")
+	}
+	switch {
+	case len(lost) == 0 && len(got) == 0:
+		return ""
+	case len(lost) == 0:
+		return "added: " + q(got)
+	case len(got) == 0:
+		return "removed: " + q(lost)
+	default:
+		return q(lost) + " became " + q(got)
 	}
 }
 
@@ -458,9 +680,11 @@ func compareFunc(add func(Finding), realm bool, k string, o, n *Func, oldS, newS
 				Detail: "If this hands out the realm's own stored data, other code may be able to change it. Check that it returns a copy."})
 		}
 	}
+	maths(add, realm, k, o, n, oldS, newS, approx)
 	if !realm {
 		return
 	}
+	storedWrite(add, k, o, n, newS)
 	entry := isEntry(n) || n.Crossing
 	sev := Medium
 	if entry {
@@ -491,7 +715,7 @@ func compareFunc(add func(Finding), realm bool, k string, o, n *Func, oldS, newS
 		if v, ok := sh.memoOrigin[f]; ok {
 			return v
 		}
-		walk(sh, f, func(g *Func, _ int) { yes = yes || g.Origin })
+		walk(sh, f, func(g *Func, _ int, _ *Shape) { yes = yes || g.Origin })
 		if sh.memoOrigin == nil {
 			sh.memoOrigin = map[*Func]bool{}
 		}
@@ -549,6 +773,19 @@ func money(add func(Finding), k string, o, n *Func, oldS, newS *Shape, approx bo
 			continue
 		}
 		name := c[strings.LastIndexByte(c, '.')+1:]
+		if newS.Ext[n.PkgCalls[c]] != nil {
+			// The package was read: what it does is followed above, not
+			// guessed from the name. A new call that pays is reported here.
+			ext := newS.Ext[n.PkgCalls[c]]
+			if g, ok := ext.Funcs[name]; ok && g.Recv == "" {
+				if hc, hv := reaches(ext, g, coinCalls); hc != "" && nc != "" {
+					add(Finding{Severity: sev, Rule: RuleNowMovesCoins, Func: k, File: n.File, Line: n.Line, Approx: approx,
+						Title:  "Pays out through a new path: " + k,
+						Detail: fmt.Sprintf("%s now calls %s in %s, which moves coins (%s%s), and did not call it before. Check the amount and who receives it.", k, c, n.PkgCalls[c], hc, viaText(hv))})
+				}
+			}
+			continue
+		}
 		if moneyCallRe.MatchString(name) {
 			add(Finding{Severity: Medium, Rule: RuleNowMovesCoins, Func: k, File: n.File, Line: n.Line, Approx: approx,
 				Title:  "Now calls " + c + ": " + k,
@@ -602,10 +839,13 @@ func guards(add func(Finding), k string, o, n *Func, oldS, newS *Shape, approx b
 			gained = append(gained, g)
 		}
 	}
-	oldID, newID := 0, 0
+	oldID, newID, oldLocalID := 0, 0, 0
 	for _, g := range og {
 		if g.Identity {
 			oldID++
+			if !g.Ext {
+				oldLocalID++
+			}
 		}
 	}
 	for _, g := range ng {
@@ -620,6 +860,13 @@ func guards(add func(Finding), k string, o, n *Func, oldS, newS *Shape, approx b
 		}
 		sort.Strings(l)
 		return clip(strings.Join(l, "; "))
+	}
+	if oldID > 0 && newID == 0 && oldLocalID == 0 {
+		// The only checks on the caller were inside imported packages.
+		add(Finding{Severity: Low, Rule: RuleAuthRemoved, Func: k, File: n.File, Line: n.Line, Approx: approx,
+			Title:  "Check in an imported package no longer reached: " + k,
+			Detail: fmt.Sprintf("The old %s reached checks on the caller inside an imported package (%s); plumb no longer finds a path to them. Read how the new version checks who may call it.", k, texts(lost))})
+		return
 	}
 	if oldID > 0 && newID == 0 {
 		var ids []Guard
@@ -705,7 +952,7 @@ func chargeChanges(add func(Finding), k string, o, n *Func, sh *Shape, entry boo
 		if i := strings.IndexAny(root, ".["); i >= 0 {
 			root = root[:i]
 		}
-		if _, pkgVar := sh.Vars[root]; !pkgVar || !chargeRe.MatchString(target) {
+		if _, pkgVar := sh.Vars[root]; !pkgVar || (sh.Charge(root) == "" && !chargeRe.MatchString(target)) {
 			continue
 		}
 		val := n.SetVals[target]
@@ -761,7 +1008,7 @@ func compareInits(add func(Finding), old, new *Shape) {
 		if had && ov == val {
 			continue
 		}
-		if chargeRe.MatchString(target) {
+		if chargeRe.MatchString(target) || chargeWhy(old, new, root) != "" {
 			file, line := n.File, n.Line
 			for _, f := range new.Inits() {
 				if f.SetVals[target] == val {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -268,4 +269,38 @@ func itoaT(i int) string {
 		i /= 10
 	}
 	return s
+}
+
+func TestDeps(t *testing.T) {
+	tree := t.TempDir()
+	pkg := filepath.Join(tree, "gno.land", "p", "x", "own")
+	if err := os.MkdirAll(pkg, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	os.WriteFile(filepath.Join(pkg, "own.gno"), []byte("package own\n"), 0o644)
+	realm := filepath.Join(tree, "gno.land", "r", "x", "v")
+	os.MkdirAll(realm, 0o755)
+	if got := FindTree(realm, "gno.land/r/x/v"); got != tree {
+		t.Fatalf("FindTree = %q, want %q", got, tree)
+	}
+	if got := FindTree(realm, "gno.land/r/other"); got != "" {
+		t.Fatalf("FindTree with the wrong path = %q", got)
+	}
+	d := &Deps{}
+	p, err := d.Load(context.Background(), "gno.land/p/x/own", []string{tree})
+	if err != nil || p.Files["own.gno"] == "" || p.Path != "gno.land/p/x/own" {
+		t.Fatalf("Load = %+v, %v", p, err)
+	}
+	for _, bad := range []string{"gno.land/../../etc", "gno.land/p/x/../../../secret", `gno.land\p`, "gno.land/p/x y", "/etc/passwd", "chain/banker"} {
+		if _, err := d.Load(context.Background(), bad, []string{tree}); err == nil {
+			t.Errorf("%q was read", bad)
+		}
+	}
+	// Not in the tree and the node not allowed: not found, nothing fetched.
+	if _, err := d.Load(context.Background(), "gno.land/p/x/missing", []string{tree}); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("missing: %v", err)
+	}
+	if !IsStdlib("chain/runtime") || IsStdlib("gno.land/p/nt/avl/v0") {
+		t.Fatal("IsStdlib")
+	}
 }

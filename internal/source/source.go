@@ -17,6 +17,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 	"time"
@@ -403,4 +404,92 @@ func (c *Client) Load(ctx context.Context, arg, domain string) (*Package, error)
 		return nil, err
 	}
 	return c.LoadRemote(ctx, pp)
+}
+
+// MaxDeps caps how many imported packages are read for one package.
+const MaxDeps = 40
+
+// importPathRe: what a package path may look like before plumb reads it from
+// disk or a node. It keeps "..", backslashes and odd characters out, since an
+// import path comes from the code being reviewed.
+var importPathRe = regexp.MustCompile(`^[a-z0-9][a-z0-9.\-]*(/[A-Za-z0-9_][A-Za-z0-9_.\-]*)+$`)
+
+// IsStdlib reports whether an import is part of Gno's standard library (its
+// first element has no dot), which plumb does not read.
+func IsStdlib(p string) bool {
+	first, _, _ := strings.Cut(p, "/")
+	return !strings.Contains(first, ".")
+}
+
+// FindTree returns the folder that holds dir's package tree, laid out by
+// package path the way gno's examples/ folder is (TREE/gno.land/p/...): dir
+// must end with the package's own path. It returns "" otherwise.
+func FindTree(dir, pkgPath string) string {
+	if pkgPath == "" || !importPathRe.MatchString(pkgPath) {
+		return ""
+	}
+	abs, err := filepath.Abs(dir)
+	if err != nil {
+		return ""
+	}
+	slash := filepath.ToSlash(abs)
+	if !strings.HasSuffix(slash, "/"+pkgPath) {
+		return ""
+	}
+	return filepath.FromSlash(strings.TrimSuffix(slash, "/"+pkgPath))
+}
+
+// Deps reads the packages that a package imports, from a local tree or from
+// the node, with the same limits as any package.
+type Deps struct {
+	Client *Client
+	// UseNode allows reading imports from the node.
+	UseNode bool
+	// Trees are local package trees to look in first.
+	Trees []string
+	cache map[string]*Package
+	errs  map[string]error
+}
+
+// Load reads one imported package. Standard library packages and malformed
+// paths are refused.
+func (d *Deps) Load(ctx context.Context, pkgPath string, trees []string) (*Package, error) {
+	if IsStdlib(pkgPath) {
+		return nil, errors.New("standard library")
+	}
+	if !importPathRe.MatchString(pkgPath) || strings.Contains(pkgPath, "..") {
+		return nil, fmt.Errorf("refusing an odd import path %q", pkgPath)
+	}
+	key := strings.Join(trees, "|") + "|" + pkgPath
+	if d.cache == nil {
+		d.cache, d.errs = map[string]*Package{}, map[string]error{}
+	}
+	if p, ok := d.cache[key]; ok {
+		return p, d.errs[key]
+	}
+	p, err := d.load(ctx, pkgPath, trees)
+	d.cache[key], d.errs[key] = p, err
+	return p, err
+}
+
+func (d *Deps) load(ctx context.Context, pkgPath string, trees []string) (*Package, error) {
+	for _, t := range append(append([]string{}, trees...), d.Trees...) {
+		dir := filepath.Join(t, filepath.FromSlash(pkgPath))
+		rel, err := filepath.Rel(t, dir)
+		if err != nil || strings.HasPrefix(rel, "..") {
+			continue
+		}
+		if st, err := os.Stat(dir); err == nil && st.IsDir() {
+			p, err := LoadDir(dir)
+			if err != nil {
+				return nil, err
+			}
+			p.Path = pkgPath
+			return p, nil
+		}
+	}
+	if !d.UseNode || d.Client == nil {
+		return nil, ErrNotFound
+	}
+	return d.Client.LoadRemote(ctx, pkgPath)
 }

@@ -85,6 +85,7 @@ func run(args []string, stdout, stderr io.Writer) (code int) {
 	height := fs.Int64("height", 0, "read on-chain packages at this block height (0 = latest)")
 	timeout := fs.Duration("timeout", 60*time.Second, "time limit for reading from the node")
 	showVersion := fs.Bool("version", false, "print the version and exit")
+	depsMode := fs.String("deps", "auto", "read imported packages to follow checks and payments into them: auto (a local package tree, or the node when a version is on chain), node, off, or a folder laid out like gno's examples/")
 
 	// Allow flags before, between and after the two positional arguments;
 	// everything after a bare "--" is positional.
@@ -177,7 +178,26 @@ func run(args []string, stdout, stderr io.Writer) (code int) {
 		return exitError
 	}
 
-	res := report.Build(oldP, newP, report.Options{Context: *ctxLines, IncludeTests: *tests, Tool: toolName, Version: version, Node: *remote, Height: *height})
+	opts := report.Options{Context: *ctxLines, IncludeTests: *tests, Tool: toolName, Version: version, Node: *remote, Height: *height, DepsCtx: ctx}
+	switch *depsMode {
+	case "off":
+		opts.DepsHint = "-deps off"
+	case "auto":
+		opts.Deps = &source.Deps{Client: client, UseNode: oldP.Remote || newP.Remote}
+		if !opts.Deps.UseNode {
+			opts.DepsHint = "use -deps node to read them from " + *remote
+		}
+	case "node":
+		opts.Deps = &source.Deps{Client: client, UseNode: true}
+	default:
+		st, err := os.Stat(*depsMode)
+		if err != nil || !st.IsDir() {
+			fmt.Fprintf(stderr, "%s: -deps must be auto, node, off or a folder\n", toolName)
+			return exitUsage
+		}
+		opts.Deps = &source.Deps{Client: client, Trees: []string{*depsMode}}
+	}
+	res := report.Build(oldP, newP, opts)
 	switch *format {
 	case "json":
 		if err := report.JSON(stdout, res, *summary); err != nil {

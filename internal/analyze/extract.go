@@ -20,9 +20,11 @@ import (
 // Guard is a statement that refuses some calls: an assert-style call, or an
 // `if` whose body panics or returns an error.
 type Guard struct {
-	Text     string // normalised: "if <cond>" or "call <name>"
-	Words    string // sorted identifiers of the condition, to pair a changed guard with its old form
-	Identity bool   // about who is calling (caller, owner, admin, permissions, ...)
+	Text     string   // normalised: "if <cond>" or "call <name>"
+	Words    string   // sorted identifiers of the condition, to pair a changed guard with its old form
+	Identity bool     // about who is calling (caller, owner, admin, permissions, ...)
+	Idents   []string // raw identifiers in the condition (to learn which variables hold authority)
+	Ext      bool     // found in an imported package, not in this one
 }
 
 // Func is one function or method.
@@ -36,21 +38,30 @@ type Func struct {
 	File     string
 	Line     int
 
-	Calls     map[string]bool   // called names: "SendCoins" and "banker.SendCoins" (and coin method values)
-	Bare      map[string]bool   // plain calls f(...) to a name that is not an import
-	Recv1     map[string]bool   // method calls x.M(...) where x is a local name or a call, not an import
-	PkgCalls  map[string]string // "alias.Name" -> import path, for calls into imported packages
-	Idents    map[string]bool   // identifiers used in the body
-	Addrs     map[string]bool   // address literals in the body
-	Assigns   map[string]bool   // root names written to (x = .., x.f = .., x[k]++, x.Set(..))
-	SetVals   map[string]string // simple `name = value` assignments, value normalised
-	Guards    []Guard
-	CoinSites int  // places in the body that send, issue or remove coins
-	Origin    bool // calls OriginCaller
-	Previous  bool // calls Previous / PreviousRealm
-	Callback  bool // takes a func-typed or interface-typed parameter
-	ReturnRef bool // returns a pointer or map
-	Approx    bool // read by the fallback scanner, not the parser
+	Calls       map[string]bool   // called names: "SendCoins" and "banker.SendCoins" (and coin method values)
+	Bare        map[string]bool   // plain calls f(...) to a name that is not an import
+	Recv1       map[string]bool   // method calls x.M(...) where x is a local name or a call, not an import
+	RecvCalls   map[string]bool   // "x.M" for method calls on a plain name x (to follow package variables into imports)
+	PkgCalls    map[string]string // "alias.Name" -> import path, for calls into imported packages
+	Idents      map[string]bool   // identifiers used in the body
+	Addrs       map[string]bool   // address literals in the body
+	Assigns     map[string]bool   // root names written to (x = .., x.f = .., x[k]++, x.Set(..))
+	SetVals     map[string]string // simple `name = value` assignments, value normalised
+	Guards      []Guard
+	CoinSites   int    // places in the body that send, issue or remove coins
+	ResultTypes string // result types as written (pointer results only)
+	Origin      bool   // calls OriginCaller
+	Previous    bool   // calls Previous / PreviousRealm
+	Callback    bool   // takes a func-typed or interface-typed parameter
+	ReturnRef   bool   // returns a pointer or map
+	Approx      bool   // read by the fallback scanner, not the parser
+
+	RecvVar string          // receiver parameter name of a method
+	RecvPtr bool            // pointer receiver
+	PayTo   map[string]bool // root names of where coins or tokens are sent
+	Nums    map[string]int  // number literals outside checks and messages
+	Denoms  map[string]int  // coin denomination literals ("ugnot", "ibc/..")
+	Ops     map[string]int  // arithmetic and comparison operators outside checks
 }
 
 // Value is a package-level constant or variable.
@@ -92,6 +103,20 @@ type Shape struct {
 	memoGuards map[*Func][]Guard
 	memoReach  map[reachKey][2]string
 	memoOrigin map[*Func]bool
+
+	// charge: package variables and constants that decide who is in charge or
+	// where money goes, learned from their names and from how they are used.
+	charge map[string]string
+
+	// Ext holds imported packages that were read too (path -> shape), so
+	// checks and payments can be followed into them. Nil when not loaded.
+	Ext map[string]*Shape
+	// Aliases maps import aliases to paths, across files.
+	Aliases map[string]string
+	// handedOut: types whose values other code can reach (exported pointer
+	// results or variables).
+	handedOut map[string]bool
+	stored    map[string]bool
 }
 
 type reachKey struct {
@@ -157,7 +182,12 @@ var (
 )
 
 // normCode normalises code text for comparing guards and values.
+// crossCallRe: the old call form cross(F)(args), written today F(cross, args).
+var crossCallRe = regexp.MustCompile(`\bcross\(([\w.]+)\)\(`)
+
 func normCode(s string) string {
+	s = crossCallRe.ReplaceAllString(s, "$1(cross, ")
+	s = strings.ReplaceAll(s, "(cross, )", "(cross)")
 	s = strings.ReplaceAll(s, "std.Address(", "address(")
 	s = qualRe.ReplaceAllString(s, "")
 	s = strings.ReplaceAll(s, "cur.Previous()", "PreviousRealm()")
@@ -178,6 +208,7 @@ func Extract(pkgPath string, files map[string]string, gnoVersion string) *Shape 
 		Consts:     map[string]*Value{},
 		Vars:       map[string]*Value{},
 		Addrs:      map[string]Loc{},
+		Aliases:    map[string]string{},
 	}
 	names := make([]string, 0, len(files))
 	for n := range files {
@@ -224,7 +255,96 @@ func Extract(pkgPath string, files map[string]string, gnoVersion string) *Shape 
 	for _, p := range good {
 		extractFile(sh, p.fset, p.f, p.name, p.src, callbackTypes, exportedTypes)
 	}
+	sh.finish()
 	return sh
+}
+
+// finish learns, from how they are used, which variables hold authority: a
+// package variable or constant compared with the caller in a check, or used
+// as the place coins are sent, is "in charge" whatever its name. Checks that
+// compare against such a variable are then checks on the caller.
+func (sh *Shape) finish() {
+	sh.charge = map[string]string{}
+	isPkg := func(n string) bool {
+		if v, ok := sh.Vars[n]; ok {
+			return !isErrorVar(v)
+		}
+		_, ok := sh.Consts[n]
+		return ok
+	}
+	for n := range sh.Vars {
+		if chargeRe.MatchString(n) && !isErrorVar(sh.Vars[n]) {
+			sh.charge[n] = "name"
+		}
+	}
+	for n := range sh.Consts {
+		if chargeRe.MatchString(n) {
+			sh.charge[n] = "name"
+		}
+	}
+	for _, k := range sortedKeys(sh.Funcs) {
+		f := sh.Funcs[k]
+		for _, g := range f.Guards {
+			if !g.Identity {
+				continue
+			}
+			for _, id := range g.Idents {
+				if isPkg(id) {
+					if _, had := sh.charge[id]; !had {
+						sh.charge[id] = "compared with the caller in " + f.Key
+					}
+				}
+			}
+		}
+		for _, to := range sortedKeys(f.PayTo) {
+			if isPkg(to) {
+				if _, had := sh.charge[to]; !had {
+					sh.charge[to] = "receives coins in " + f.Key
+				}
+			}
+		}
+	}
+	for _, f := range sh.Funcs {
+		for i, g := range f.Guards {
+			if g.Identity {
+				continue
+			}
+			for _, id := range g.Idents {
+				if _, c := sh.charge[id]; c && isPkg(id) {
+					f.Guards[i].Identity = true
+				}
+			}
+		}
+	}
+	// Types whose values leave the package or live in its state.
+	sh.handedOut, sh.stored = map[string]bool{}, map[string]bool{}
+	typeWord := regexp.MustCompile(`\b[A-Za-z_]\w*\b`)
+	for _, v := range sh.Vars {
+		for _, w := range typeWord.FindAllString(v.Type+" "+v.Text, -1) {
+			sh.stored[w] = true
+			if v.Exported {
+				sh.handedOut[w] = true
+			}
+		}
+	}
+	for _, f := range sh.Funcs {
+		if !f.Exported || f.ResultTypes == "" {
+			continue
+		}
+		for _, w := range typeWord.FindAllString(f.ResultTypes, -1) {
+			sh.handedOut[w] = true
+			sh.stored[w] = true
+		}
+	}
+}
+
+// Charge reports why a package variable or constant counts as deciding who
+// is in charge ("" when it does not).
+func (sh *Shape) Charge(name string) string {
+	if sh == nil {
+		return ""
+	}
+	return sh.charge[name]
 }
 
 // isRealmPath: realms live under /r/ (and the chain's /e/ ephemeral paths).
@@ -260,6 +380,7 @@ func extractFile(sh *Shape, fset *token.FileSet, f *ast.File, name, src string, 
 			alias = path.Base(path.Dir(p))
 		}
 		imports[alias] = p
+		sh.Aliases[alias] = p
 	}
 
 	// Address literals: string literals only (never comments), noting those
@@ -311,6 +432,10 @@ func extractFile(sh *Shape, fset *token.FileSet, f *ast.File, name, src string, 
 			fn.Exported = d.Name.IsExported()
 			if d.Recv != nil && len(d.Recv.List) > 0 {
 				fn.Recv = recvName(d.Recv.List[0].Type)
+				_, fn.RecvPtr = d.Recv.List[0].Type.(*ast.StarExpr)
+				if len(d.Recv.List[0].Names) > 0 {
+					fn.RecvVar = d.Recv.List[0].Names[0].Name
+				}
 				if e, known := exportedTypes[fn.Recv]; known {
 					fn.Exported = fn.Exported && e
 				} else {
@@ -350,6 +475,7 @@ func extractFile(sh *Shape, fset *token.FileSet, f *ast.File, name, src string, 
 					// fresh copy, and flagging every one is noise.
 					if isPtrOrMap(r.Type) {
 						fn.ReturnRef = true
+						fn.ResultTypes += " " + text(r.Type)
 					}
 				}
 			}
@@ -377,14 +503,25 @@ func isRenderName(name string) bool {
 
 func newFunc(name, file string, line int) *Func {
 	return &Func{Name: name, File: file, Line: line,
-		Calls: map[string]bool{}, Bare: map[string]bool{}, Recv1: map[string]bool{}, PkgCalls: map[string]string{},
-		Idents: map[string]bool{}, Addrs: map[string]bool{}, Assigns: map[string]bool{}, SetVals: map[string]string{}}
+		Calls: map[string]bool{}, Bare: map[string]bool{}, Recv1: map[string]bool{}, RecvCalls: map[string]bool{}, PkgCalls: map[string]string{},
+		Idents: map[string]bool{}, Addrs: map[string]bool{}, Assigns: map[string]bool{}, SetVals: map[string]string{},
+		PayTo: map[string]bool{}, Nums: map[string]int{}, Denoms: map[string]int{}, Ops: map[string]int{}}
 }
 
 func readBody(fn *Func, body *ast.BlockStmt, imports map[string]string, text func(ast.Node) string, inRender bool, addLit func(*ast.BasicLit, bool)) {
+	// callerLocals: local names that hold the caller (x := cur.Previous().Address()).
+	callerLocals := map[string]bool{}
+	guardConds := map[ast.Node]bool{}
 	ast.Inspect(body, func(n ast.Node) bool {
 		switch n := n.(type) {
 		case *ast.AssignStmt:
+			if len(n.Lhs) == len(n.Rhs) {
+				for i, l := range n.Lhs {
+					if id, ok := l.(*ast.Ident); ok && callerExprRe.MatchString(text(n.Rhs[i])) {
+						callerLocals[id.Name] = true
+					}
+				}
+			}
 			if n.Tok != token.DEFINE {
 				for i, l := range n.Lhs {
 					r := rootIdent(l)
@@ -402,8 +539,12 @@ func readBody(fn *Func, body *ast.BlockStmt, imports map[string]string, text fun
 				fn.Assigns[r] = true
 			}
 		case *ast.IfStmt:
-			if g, isGuard := guardOf(n, text); isGuard {
+			if g, isGuard := guardOf(n, text, callerLocals); isGuard {
 				fn.Guards = append(fn.Guards, g)
+				guardConds[n.Cond] = true
+				if n.Init != nil {
+					guardConds[n.Init] = true
+				}
 			}
 		case *ast.SelectorExpr:
 			// A coin function taken as a value (pay := b.SendCoins) moves coins too.
@@ -433,6 +574,14 @@ func readBody(fn *Func, body *ast.BlockStmt, imports map[string]string, text fun
 					name = "NewBankerReadonly"
 				}
 				fn.Calls[name] = true
+				switch {
+				case name == "SendCoins" && len(n.Args) >= 2:
+					fn.PayTo[rootIdent(n.Args[1])] = true
+				case (name == "Transfer" || name == "Mint") && len(n.Args) >= 1:
+					fn.PayTo[rootIdent(n.Args[0])] = true
+				case name == "TransferFrom" && len(n.Args) >= 2:
+					fn.PayTo[rootIdent(n.Args[1])] = true
+				}
 				switch x := fun.X.(type) {
 				case *ast.Ident:
 					fn.Calls[x.Name+"."+name] = true
@@ -440,6 +589,7 @@ func readBody(fn *Func, body *ast.BlockStmt, imports map[string]string, text fun
 						fn.PkgCalls[x.Name+"."+name] = p
 					} else {
 						fn.Recv1[name] = true
+						fn.RecvCalls[x.Name+"."+name] = true
 					}
 				case *ast.CallExpr:
 					// getBanker().SendCoins(...)
@@ -472,13 +622,142 @@ func readBody(fn *Func, body *ast.BlockStmt, imports map[string]string, text fun
 		}
 		return true
 	})
+	delete(fn.PayTo, "")
+	if !inRender {
+		readMaths(fn, body, guardConds)
+	}
+}
+
+// callerExprRe: an expression that yields the caller's identity.
+var callerExprRe = regexp.MustCompile(`\b(PreviousRealm|Previous|OriginCaller)\(\)`)
+
+// denomRe: string literals that read as coin denominations.
+var denomRe = regexp.MustCompile(`^"(ugnot|ibc/[0-9A-Fa-f]{8,}|/[a-z0-9.]+/[a-z]/[^":]+:[A-Za-z0-9_]+)"$`)
+
+// coinCtxRe: types and calls whose string arguments are denominations.
+var coinCtxRe = regexp.MustCompile(`^(Coin|Coins|NewCoin|NewCoins|AmountOf|IssueCoin|RemoveCoin|ParseCoin|ParseCoins|GetCoins)$`)
+
+// readMaths records number literals, coin denominations and operators in a
+// body, leaving out the conditions of checks (compared as checks) and the
+// arguments of panics and error constructors (messages).
+func readMaths(fn *Func, body *ast.BlockStmt, skip map[ast.Node]bool) {
+	coinLits := map[ast.Node]bool{}
+	markStrings := func(n ast.Node) {
+		ast.Inspect(n, func(x ast.Node) bool {
+			if l, ok := x.(*ast.BasicLit); ok && l.Kind == token.STRING {
+				coinLits[l] = true
+			}
+			return true
+		})
+	}
+	tail := func(e ast.Expr) string {
+		switch t := e.(type) {
+		case *ast.Ident:
+			return t.Name
+		case *ast.SelectorExpr:
+			return t.Sel.Name
+		case *ast.ArrayType:
+			if sel, ok := t.Elt.(*ast.SelectorExpr); ok {
+				return sel.Sel.Name
+			}
+		}
+		return ""
+	}
+	ast.Inspect(body, func(n ast.Node) bool {
+		switch t := n.(type) {
+		case *ast.CompositeLit:
+			if coinCtxRe.MatchString(tail(t.Type)) {
+				markStrings(t)
+			}
+		case *ast.CallExpr:
+			if coinCtxRe.MatchString(tail(t.Fun)) {
+				for _, a := range t.Args {
+					markStrings(a)
+				}
+			}
+		}
+		return true
+	})
+	ast.Inspect(body, func(n ast.Node) bool {
+		if skip[n] {
+			return false
+		}
+		switch t := n.(type) {
+		case *ast.FuncLit:
+			return true
+		case *ast.ForStmt:
+			// Loop counters (i := 0; i < n; i++) are machinery, not amounts.
+			if t.Init != nil {
+				skip[t.Init] = true
+			}
+			if t.Cond != nil {
+				skip[t.Cond] = true
+			}
+			if t.Post != nil {
+				skip[t.Post] = true
+			}
+		case *ast.CallExpr:
+			name := ""
+			switch f := t.Fun.(type) {
+			case *ast.Ident:
+				name = f.Name
+			case *ast.SelectorExpr:
+				name = f.Sel.Name
+			}
+			if name == "panic" || name == "New" || name == "Errorf" || name == "Sprintf" || name == "Println" || name == "Emit" || strings.HasPrefix(name, "Err") {
+				return false
+			}
+		case *ast.BasicLit:
+			switch t.Kind {
+			case token.INT, token.FLOAT:
+				// Zero is mostly "nothing" in returns and resets, not an amount.
+				if v := normNum(t.Value); v != "0" {
+					fn.Nums[v]++
+				}
+			case token.STRING:
+				if denomRe.MatchString(t.Value) || coinLits[t] {
+					fn.Denoms[strings.Trim(t.Value, `"`)]++
+				}
+			}
+		case *ast.BinaryExpr:
+			switch t.Op {
+			case token.ADD, token.SUB, token.MUL, token.QUO, token.REM, token.SHL, token.SHR,
+				token.LSS, token.LEQ, token.GTR, token.GEQ:
+				fn.Ops[t.Op.String()]++
+			}
+		case *ast.AssignStmt:
+			switch t.Tok {
+			case token.ADD_ASSIGN, token.SUB_ASSIGN, token.MUL_ASSIGN, token.QUO_ASSIGN, token.REM_ASSIGN:
+				fn.Ops[strings.TrimSuffix(t.Tok.String(), "=")]++
+			}
+		case *ast.IncDecStmt:
+			if t.Tok == token.INC {
+				fn.Ops["+"]++
+			} else {
+				fn.Ops["-"]++
+			}
+		}
+		return true
+	})
+}
+
+// normNum writes a number literal one way (10_000 and 10000 are the same).
+func normNum(s string) string {
+	s = strings.ToLower(strings.ReplaceAll(s, "_", ""))
+	if len(s) > 1 && s[0] == '0' && s[1] >= '0' && s[1] <= '9' {
+		return s // octal, kept as written
+	}
+	if strings.HasPrefix(s, "0x") || strings.HasPrefix(s, "0b") || strings.HasPrefix(s, "0o") || strings.ContainsAny(s, ".e") {
+		return s
+	}
+	return strings.TrimLeft(s, "0") + map[bool]string{true: "0"}[strings.TrimLeft(s, "0") == ""]
 }
 
 // guardOf recognises an if-statement that refuses some calls: its body
 // panics, or returns an error (not nil, not a plain false or zero). The
 // guard is about identity when its condition mentions who is calling, or its
 // refusal says so ("unauthorized").
-func guardOf(n *ast.IfStmt, text func(ast.Node) string) (Guard, bool) {
+func guardOf(n *ast.IfStmt, text func(ast.Node) string, callerLocals map[string]bool) (Guard, bool) {
 	stops, refuses := false, false
 	ast.Inspect(n.Body, func(x ast.Node) bool {
 		switch t := x.(type) {
@@ -532,6 +811,7 @@ func guardOf(n *ast.IfStmt, text func(ast.Node) string) (Guard, bool) {
 		}
 	}
 	words := map[string]bool{}
+	var idents []string
 	identity := refuses
 	var cond ast.Node = n.Cond
 	condText := text(n.Cond)
@@ -545,12 +825,24 @@ func guardOf(n *ast.IfStmt, text func(ast.Node) string) (Guard, bool) {
 			if !goWords[t.Name] && !qualRe.MatchString(t.Name+".") {
 				words[strings.ToLower(t.Name)] = true
 			}
-			if identityRe.MatchString(t.Name) {
+			if identityRe.MatchString(t.Name) || callerLocals[t.Name] {
 				identity = true
 			}
 		case *ast.SelectorExpr:
 			if identityRe.MatchString(t.Sel.Name) {
 				identity = true
+			}
+		case *ast.BinaryExpr:
+			// Only equality marks a variable as holding authority
+			// (caller != boss); an ordered comparison (amount < limit)
+			// is a setting.
+			if t.Op == token.EQL || t.Op == token.NEQ {
+				idents = append(idents, rootIdent(t.X), rootIdent(t.Y))
+			}
+		case *ast.CallExpr:
+			// members.Has(caller), Ownable.Owned(): the receiver holds authority.
+			if sel, ok := t.Fun.(*ast.SelectorExpr); ok {
+				idents = append(idents, rootIdent(sel.X))
 			}
 		}
 		return true
@@ -560,7 +852,10 @@ func guardOf(n *ast.IfStmt, text func(ast.Node) string) (Guard, bool) {
 		list = append(list, w)
 	}
 	sort.Strings(list)
-	return Guard{Text: "if " + normCode(condText), Words: strings.Join(list, ","), Identity: identity}, true
+	if callerExprRe.MatchString(condText) {
+		identity = true
+	}
+	return Guard{Text: "if " + normCode(condText), Words: strings.Join(list, ","), Identity: identity, Idents: idents}, true
 }
 
 // isErrorExpr: a returned value that reads as an error, not a plain value.

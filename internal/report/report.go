@@ -3,6 +3,7 @@
 package report
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -24,6 +25,11 @@ type Side struct {
 	Creator string `json:"creator,omitempty"` // deployer, from the chain's gnomod.toml
 	Node    string `json:"node,omitempty"`    // node it was read from, for on-chain packages
 	Height  int64  `json:"height,omitempty"`  // block height asked for (0 = latest)
+	// Imports: packages this version imports (standard library left out),
+	// and which of them were read so checks and payments could be followed.
+	Imports     int      `json:"imports"`
+	ImportsRead int      `json:"imports_read"`
+	NotRead     []string `json:"imports_not_read,omitempty"`
 }
 
 // FileChange is one file's change.
@@ -45,6 +51,7 @@ type Result struct {
 	Files    []FileChange      `json:"files"`
 	Findings []analyze.Finding `json:"findings"`
 	Counts   map[string]int    `json:"counts"`
+	DepsHint string            `json:"-"`
 }
 
 // Options control what goes into a Result.
@@ -55,6 +62,12 @@ type Options struct {
 	Version      string
 	Node         string // RPC address used for on-chain packages
 	Height       int64
+	// Deps, when set, reads the imported packages so checks and payments
+	// can be followed into them. Nil leaves imports unread.
+	Deps    *source.Deps
+	DepsCtx context.Context
+	// DepsHint is shown next to imports that could not be read.
+	DepsHint string
 }
 
 // hiddenRe finds characters that change how source text looks without
@@ -72,11 +85,12 @@ func Build(oldP, newP *source.Package, opt Options) *Result {
 		return s
 	}
 	r := &Result{
-		Tool:    opt.Tool,
-		Version: opt.Version,
-		Old:     side(oldP),
-		New:     side(newP),
-		Counts:  map[string]int{},
+		Tool:     opt.Tool,
+		Version:  opt.Version,
+		DepsHint: opt.DepsHint,
+		Old:      side(oldP),
+		New:      side(newP),
+		Counts:   map[string]int{},
 	}
 	names := map[string]bool{}
 	for n := range oldP.Files {
@@ -127,6 +141,8 @@ func Build(oldP, newP *source.Package, opt Options) *Result {
 
 	oldS := analyze.Extract(pathOf(oldP, newP), oldP.Files, source.GnoVersion(modOf(oldP)))
 	newS := analyze.Extract(pathOf(newP, oldP), newP.Files, source.GnoVersion(modOf(newP)))
+	readImports(opt, oldP, oldS, &r.Old)
+	readImports(opt, newP, newS, &r.New)
 	r.Findings = analyze.Compare(oldS, newS)
 
 	// A new version published by a different address than the old one.
@@ -307,6 +323,82 @@ func label(s Side) string {
 }
 
 // Text writes the human report.
+// readImports reads the packages sh imports (up to source.MaxDeps), so the
+// analysis can follow calls into them.
+func readImports(opt Options, p *source.Package, sh *analyze.Shape, side *Side) {
+	var paths []string
+	for _, ip := range sortedImports(sh) {
+		if !source.IsStdlib(ip) {
+			paths = append(paths, ip)
+		}
+	}
+	side.Imports = len(paths)
+	if opt.Deps == nil {
+		side.NotRead = paths
+		return
+	}
+	ctx := opt.DepsCtx
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	var trees []string
+	if !p.Remote {
+		if t := source.FindTree(p.Name, sh.Path); t != "" {
+			trees = append(trees, t)
+		}
+	}
+	sh.Ext = map[string]*analyze.Shape{}
+	for i, ip := range paths {
+		if i >= source.MaxDeps {
+			side.NotRead = append(side.NotRead, paths[i:]...)
+			break
+		}
+		dp, err := opt.Deps.Load(ctx, ip, trees)
+		if err != nil {
+			side.NotRead = append(side.NotRead, ip)
+			continue
+		}
+		sh.Ext[ip] = analyze.Extract(ip, dp.Files, source.GnoVersion(modOf(dp)))
+		side.ImportsRead++
+	}
+}
+
+func sortedImports(sh *analyze.Shape) []string {
+	out := make([]string, 0, len(sh.Imports))
+	for k := range sh.Imports {
+		out = append(out, k)
+	}
+	sort.Strings(out)
+	return out
+}
+
+func importsLine(r *Result, hint string) string {
+	if r.Old.Imports+r.New.Imports == 0 {
+		return ""
+	}
+	s := fmt.Sprintf("Imports followed: %d of %d read in the old version, %d of %d in the new", r.Old.ImportsRead, r.Old.Imports, r.New.ImportsRead, r.New.Imports)
+	missing := map[string]bool{}
+	for _, m := range append(append([]string{}, r.Old.NotRead...), r.New.NotRead...) {
+		missing[m] = true
+	}
+	if len(missing) > 0 {
+		var l []string
+		for m := range missing {
+			l = append(l, m)
+		}
+		sort.Strings(l)
+		if len(l) > 4 {
+			l = append(l[:4], fmt.Sprintf("and %d more", len(l)-4))
+		}
+		s += " (not read: " + strings.Join(l, ", ")
+		if hint != "" {
+			s += "; " + hint
+		}
+		s += ")"
+	}
+	return s
+}
+
 func Text(w io.Writer, r *Result, color, summaryOnly bool) {
 	p := colors(color)
 	a, rm, ch, tests := fileSummary(r)
@@ -319,6 +411,9 @@ func Text(w io.Writer, r *Result, color, summaryOnly bool) {
 		fmt.Fprintf(w, "; %s", plural(tests, "test file"))
 	}
 	fmt.Fprintln(w, ")")
+	if l := importsLine(r, r.DepsHint); l != "" {
+		fmt.Fprintln(w, Safe(l))
+	}
 	fmt.Fprintf(w, "\n%sWhat to read first:%s %s\n", p.bold, p.reset, countLine(r))
 	for _, f := range r.Findings {
 		loc := Safe(f.File)
