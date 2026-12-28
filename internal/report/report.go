@@ -30,6 +30,18 @@ type Side struct {
 	Imports     int      `json:"imports"`
 	ImportsRead int      `json:"imports_read"`
 	NotRead     []string `json:"imports_not_read,omitempty"`
+	// Live state read from the node (on-chain versions only).
+	RealmAddress string       `json:"realm_address,omitempty"`
+	Balance      string       `json:"balance,omitempty"`
+	State        []StateValue `json:"state,omitempty"`
+}
+
+// StateValue is one package-level value as the chain holds it now.
+type StateValue struct {
+	Name  string `json:"name"`
+	Value string `json:"value,omitempty"`
+	Why   string `json:"why,omitempty"`   // why it was read
+	Error string `json:"error,omitempty"` // when the node could not answer
 }
 
 // FileChange is one file's change.
@@ -52,6 +64,7 @@ type Result struct {
 	Findings []analyze.Finding `json:"findings"`
 	Counts   map[string]int    `json:"counts"`
 	DepsHint string            `json:"-"`
+	Sim      *SimSection       `json:"simulation,omitempty"`
 }
 
 // Options control what goes into a Result.
@@ -68,6 +81,9 @@ type Options struct {
 	DepsCtx context.Context
 	// DepsHint is shown next to imports that could not be read.
 	DepsHint string
+	// State, when set, reads current values and the realm's balance for
+	// on-chain versions with read-only queries.
+	State *source.Client
 }
 
 // hiddenRe finds characters that change how source text looks without
@@ -143,7 +159,10 @@ func Build(oldP, newP *source.Package, opt Options) *Result {
 	newS := analyze.Extract(pathOf(newP, oldP), newP.Files, source.GnoVersion(modOf(newP)))
 	readImports(opt, oldP, oldS, &r.Old)
 	readImports(opt, newP, newS, &r.New)
+	readState(opt, oldP, oldS, &r.Old)
+	readState(opt, newP, newS, &r.New)
 	r.Findings = analyze.Compare(oldS, newS)
+	r.Findings = append(r.Findings, stateFindings(r, oldS, newS)...)
 
 	// A new version published by a different address than the old one.
 	if r.Old.Creator != "" && r.New.Creator != "" && r.Old.Creator != r.New.Creator {
@@ -293,7 +312,7 @@ func fileSummary(r *Result) (added, removed, changed, tests int) {
 }
 
 // disclaimer is printed with every result, clean or not.
-const disclaimer = "Each line is a place to read, not a verdict. plumb compares code against 17 known patterns; a clean result means none of them changed, not that the new version is safe. Read the diff."
+const disclaimer = "Each line is a place to read, not a verdict. plumb compares code against 20 known patterns; a clean result means none of them changed, not that the new version is safe. Read the diff."
 
 func countLine(r *Result) string {
 	if len(r.Findings) == 0 {
@@ -363,6 +382,114 @@ func readImports(opt Options, p *source.Package, sh *analyze.Shape, side *Side) 
 	}
 }
 
+// readState reads, for an on-chain realm, its balance and the current values
+// of the names in its watch list. Queries are read-only (vm/qeval and
+// bank/balances): nothing is signed or sent.
+func readState(opt Options, p *source.Package, sh *analyze.Shape, side *Side) {
+	if opt.State == nil || !p.Remote || !sh.IsRealm || sh.Path == "" {
+		return
+	}
+	ctx := opt.DepsCtx
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	side.RealmAddress = source.RealmAddress(sh.Path)
+	if b, err := opt.State.Balance(ctx, side.RealmAddress); err == nil {
+		side.Balance = b
+	} else {
+		side.Balance = "(could not read: " + firstLineOf(err.Error()) + ")"
+	}
+	for _, n := range sh.WatchList() {
+		sv := StateValue{Name: n, Why: watchWhy(sh, n)}
+		if v, err := opt.State.ReadVar(ctx, sh.Path, n); err != nil {
+			sv.Error = firstLineOf(err.Error())
+		} else {
+			sv.Value = v
+		}
+		side.State = append(side.State, sv)
+	}
+}
+
+func watchWhy(sh *analyze.Shape, n string) string {
+	if w := sh.Charge(n); w != "" {
+		if w == "name" {
+			return "in charge"
+		}
+		return "in charge: " + w
+	}
+	return "setting"
+}
+
+func firstLineOf(s string) string {
+	if i := strings.IndexByte(s, '\n'); i >= 0 {
+		s = s[:i]
+	}
+	if len(s) > 160 {
+		s = s[:160] + "…"
+	}
+	return s
+}
+
+var addrValueRe = regexp.MustCompile(`^g1[02-9ac-hj-np-z]{38}$`)
+
+// stateFindings compares what the two deployed versions hold now: a
+// variable in charge that names a different address in the new realm than
+// in the old one means control is not where it was.
+func stateFindings(r *Result, oldS, newS *analyze.Shape) []analyze.Finding {
+	var out []analyze.Finding
+	if len(r.Old.State) == 0 || len(r.New.State) == 0 {
+		return nil
+	}
+	old := map[string]string{}
+	for _, v := range r.Old.State {
+		old[v.Name] = v.Value
+	}
+	for _, v := range r.New.State {
+		ov, ok := old[v.Name]
+		if !ok || !addrValueRe.MatchString(ov) || !addrValueRe.MatchString(v.Value) || ov == v.Value {
+			continue
+		}
+		if oldS.Charge(v.Name) == "" && newS.Charge(v.Name) == "" {
+			continue
+		}
+		out = append(out, analyze.Finding{Severity: analyze.Medium, Level: "medium", Rule: "PL20",
+			Title:  "In charge now differs: " + v.Name,
+			Detail: fmt.Sprintf("On chain right now, %s is %s in the old realm and %s in the new one. Check that the new address belongs to the same people.", v.Name, ov, v.Value)})
+	}
+	return out
+}
+
+func nodeOf(r *Result) string {
+	if r.Old.Node != "" {
+		return r.Old.Node
+	}
+	return r.New.Node
+}
+
+func stateLines(r *Result) []string {
+	var l []string
+	for _, s := range []struct {
+		tag  string
+		side Side
+	}{{"old", r.Old}, {"new", r.New}} {
+		if s.side.RealmAddress == "" {
+			continue
+		}
+		l = append(l, fmt.Sprintf("%s  coins held by %s: %s", s.tag, s.side.RealmAddress, s.side.Balance))
+		for _, v := range s.side.State {
+			val := v.Value
+			if v.Error != "" {
+				val = "(could not read: " + v.Error + ")"
+			}
+			if len(val) > 200 {
+				val = val[:200] + "…"
+			}
+			l = append(l, fmt.Sprintf("%s  %s = %s  (%s)", s.tag, v.Name, val, v.Why))
+		}
+	}
+	return l
+}
+
 func sortedImports(sh *analyze.Shape) []string {
 	out := make([]string, 0, len(sh.Imports))
 	for k := range sh.Imports {
@@ -414,6 +541,13 @@ func Text(w io.Writer, r *Result, color, summaryOnly bool) {
 	if l := importsLine(r, r.DepsHint); l != "" {
 		fmt.Fprintln(w, Safe(l))
 	}
+	if sl := stateLines(r); len(sl) > 0 {
+		fmt.Fprintf(w, "\n%sOn chain now%s %s(read-only queries to %s; nothing signed or sent)%s\n", p.bold, p.reset, p.dim, Safe(nodeOf(r)), p.reset)
+		for _, x := range sl {
+			fmt.Fprintf(w, "  %s\n", Safe(x))
+		}
+	}
+	writeSim(w, r, p.bold, p.reset, false)
 	fmt.Fprintf(w, "\n%sWhat to read first:%s %s\n", p.bold, p.reset, countLine(r))
 	for _, f := range r.Findings {
 		loc := Safe(f.File)
@@ -532,6 +666,16 @@ func Markdown(w io.Writer, r *Result, summaryOnly bool) {
 		}
 	}
 	fmt.Fprintln(w, "\n"+disclaimer)
+	if l := importsLine(r, r.DepsHint); l != "" {
+		fmt.Fprintln(w, "\n"+mdCell(l))
+	}
+	if sl := stateLines(r); len(sl) > 0 {
+		fmt.Fprintf(w, "\n**On chain now** (read-only queries to %s; nothing signed or sent)\n\n", mdCell(nodeOf(r)))
+		for _, x := range sl {
+			fmt.Fprintf(w, "- %s\n", mdCell(x))
+		}
+	}
+	writeSim(w, r, "", "", true)
 	fmt.Fprintln(w, "\n| File | Status | + | − |\n|---|---|---|---|")
 	for _, f := range r.Files {
 		if f.Status == "same" {

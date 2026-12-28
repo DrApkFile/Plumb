@@ -1275,3 +1275,39 @@ func sortedKeys[V any](m map[string]V) []string {
 	sort.Strings(out)
 	return out
 }
+
+// pauseRe: switches whose current value matters (paused, halted, enabled).
+var pauseRe = regexp.MustCompile(`(?i)(paus|halt|frozen|freeze|enabled|disabled|locked|stopped|emergency|shutdown)`)
+
+// MaxWatch caps how many values are read from the chain for one package.
+const MaxWatch = 24
+
+// WatchList names the package-level variables and constants whose current
+// on-chain value a reviewer wants beside the diff: who is in charge, fees,
+// limits and similar settings, and pause switches. In-charge names come
+// first.
+func (sh *Shape) WatchList() []string {
+	var first, rest []string
+	seen := map[string]bool{}
+	for _, n := range sortedKeys(sh.charge) {
+		first, seen[n] = append(first, n), true
+	}
+	for _, n := range sortedKeys(sh.Vars) {
+		if seen[n] || isErrorVar(sh.Vars[n]) {
+			continue
+		}
+		if policyNameRe.MatchString(n) || pauseRe.MatchString(n) {
+			rest, seen[n] = append(rest, n), true
+		}
+	}
+	for _, n := range sortedKeys(sh.Consts) {
+		if !seen[n] && policyNameRe.MatchString(n) {
+			rest = append(rest, n)
+		}
+	}
+	out := append(first, rest...)
+	if len(out) > MaxWatch {
+		out = out[:MaxWatch]
+	}
+	return out
+}

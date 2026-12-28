@@ -1,0 +1,856 @@
+// Package sim runs both versions of a realm in a local GnoVM, with the same
+// generated calls from the same callers, and reports where they behave
+// differently: a caller that was refused and now gets through, a call that
+// pays out a different amount, a result that changed.
+//
+// It runs the code through the user's own `gno test` (filetests), in a
+// throwaway folder, offline: every imported package is written into that
+// folder first. Nothing is signed or sent to any chain.
+//
+// A simulation that finds nothing is not a safety verdict: it tried a small
+// set of callers and inputs, from a starting state that only copies simple
+// values from the chain.
+package sim
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/DrApkFile/plumb/internal/analyze"
+	"github.com/DrApkFile/plumb/internal/source"
+)
+
+// Config says how to run the simulation.
+type Config struct {
+	Gno      string        // path to the gno command
+	GnoRoot  string        // GNOROOT for the gno command ("" leaves it as is)
+	Timeout  time.Duration // for each gno test run
+	MaxCalls int           // generated calls per version
+	Keep     string        // when set, the work folder is kept here
+}
+
+// Version is one side to run.
+type Version struct {
+	Label string // "old" or "new"
+	Path  string // package path
+	Files map[string]string
+	Shape *analyze.Shape
+	// Deps holds every package the version imports, directly or not,
+	// keyed by path (standard library left out).
+	Deps map[string]map[string]string
+	// State: current on-chain values of package variables (name -> value as
+	// plumb shows it). Only simple values are copied into the run.
+	State map[string]string
+	// Coins the realm holds on chain, in ugnot (-1 when unknown).
+	Coins int64
+	// StateFrom says where State came from when not this version's own realm.
+	StateFrom string
+}
+
+// DefaultCoins is what the realm holds at the start of each call when the
+// chain shows less (or the version is not deployed), so payouts can be seen.
+const DefaultCoins = 1_000_000
+
+// Persona is who makes a call.
+type Persona struct {
+	Name   string // deployer, admin, stranger, realm
+	Addr   string // origin caller ("" = the default origin of gno test)
+	Realm  string // a code realm in between, or ""
+	Detail string
+}
+
+// Call is one generated call.
+type Call struct {
+	Key     string // stable across versions: func|persona|args
+	Func    string
+	Persona Persona
+	Args    []string // Gno expressions
+	ArgSet  string
+	Send    int64 // ugnot sent with the call
+}
+
+// Outcome is what one call did.
+type Outcome struct {
+	Call        Call
+	Ran         bool   // the call ran (it may still have been refused)
+	OK          bool   // finished without a panic
+	Error       string // panic message, or why it could not run
+	RealmAfter  string // coins the realm holds after the call
+	CallerAfter string
+	Returns     string
+}
+
+// Side is the result for one version.
+type Side struct {
+	Label     string
+	Built     bool
+	BuildErr  string
+	Outcomes  map[string]*Outcome
+	Copied    []string // state copied from the chain
+	NotCopied []string
+	Skipped   []string // functions not run, with why
+	Style     string
+	StateFrom string
+	Coins     int64 // ugnot the realm held at the start of each call
+}
+
+// Diff is one behaviour difference.
+type Diff struct {
+	Severity analyze.Severity
+	Func     string
+	Kind     string // now-allows, now-refuses, pays-differently, returns-differently, new-pays
+	Title    string
+	Detail   string
+}
+
+// Result of a simulation.
+type Result struct {
+	Old, New *Side
+	Diffs    []Diff
+	Calls    int
+	Personas []Persona
+	Gno      string
+}
+
+var (
+	identRe   = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]{0,63}$`)
+	pathRe    = regexp.MustCompile(`^[a-z0-9][a-z0-9.\-]*(/[A-Za-z0-9_][A-Za-z0-9_.\-]*)+$`)
+	addrRe    = regexp.MustCompile(`^g1[02-9ac-hj-np-z]{38}$`)
+	intRe     = regexp.MustCompile(`^-?[0-9]{1,30}$`)
+	pkgLineRe = regexp.MustCompile(`(?m)^package\s+([A-Za-z_][A-Za-z0-9_]*)`)
+	coinRe    = regexp.MustCompile(`^([0-9]{1,30})ugnot$`)
+)
+
+// FakeAddr is a valid address made from a label, for callers that hold no
+// keys anywhere.
+func FakeAddr(label string) string {
+	sum := sha256.Sum256([]byte("plumb-sim:" + label))
+	return source.Bech32("g", sum[:20])
+}
+
+// Supported parameter types and the values tried for each, per set.
+var argValues = map[string]map[string]string{
+	"int":     {"typical": "10000", "zero": "0", "large": "1000000000000", "negative": "-1"},
+	"int64":   {"typical": "10000", "zero": "0", "large": "1000000000000", "negative": "-1"},
+	"int32":   {"typical": "10000", "zero": "0", "large": "2147483647", "negative": "-1"},
+	"int16":   {"typical": "10000", "zero": "0", "large": "32767", "negative": "-1"},
+	"int8":    {"typical": "100", "zero": "0", "large": "127", "negative": "-1"},
+	"uint":    {"typical": "10000", "zero": "0", "large": "1000000000000", "negative": "0"},
+	"uint64":  {"typical": "10000", "zero": "0", "large": "1000000000000", "negative": "0"},
+	"uint32":  {"typical": "10000", "zero": "0", "large": "4294967295", "negative": "0"},
+	"uint16":  {"typical": "10000", "zero": "0", "large": "65535", "negative": "0"},
+	"uint8":   {"typical": "100", "zero": "0", "large": "255", "negative": "0"},
+	"bool":    {"typical": "true", "zero": "false", "large": "true", "negative": "false"},
+	"string":  {"typical": `"plumb"`, "zero": `""`, "large": strconv.Quote(strings.Repeat("plumb", 60)), "negative": `"-1"`},
+	"address": {}, // filled per call
+}
+
+var argSets = []string{"typical", "zero", "large", "negative"}
+
+// splitSig turns "(realm, int64, address) string" into its parameter and
+// result types.
+func splitSig(sig string) (params, results []string) {
+	if !strings.HasPrefix(sig, "(") {
+		return nil, nil
+	}
+	depth, end := 0, -1
+	for i, c := range sig {
+		switch c {
+		case '(':
+			depth++
+		case ')':
+			depth--
+			if depth == 0 && end < 0 {
+				end = i
+			}
+		}
+	}
+	if end < 0 {
+		return nil, nil
+	}
+	split := func(s string) []string {
+		s = strings.TrimSpace(s)
+		if s == "" {
+			return nil
+		}
+		var out []string
+		d, start := 0, 0
+		for i, c := range s {
+			switch c {
+			case '(', '[', '{':
+				d++
+			case ')', ']', '}':
+				d--
+			case ',':
+				if d == 0 {
+					out = append(out, strings.TrimSpace(s[start:i]))
+					start = i + 1
+				}
+			}
+		}
+		return append(out, strings.TrimSpace(s[start:]))
+	}
+	params = split(sig[1:end])
+	rest := strings.TrimSpace(sig[end+1:])
+	if strings.HasPrefix(rest, "(") && strings.HasSuffix(rest, ")") {
+		results = split(rest[1 : len(rest)-1])
+	} else if rest != "" {
+		results = []string{rest}
+	}
+	return
+}
+
+func normType(t string) string {
+	t = strings.TrimSpace(t)
+	t = strings.TrimPrefix(t, "std.")
+	return t
+}
+
+func printable(t string) bool {
+	switch normType(t) {
+	case "int", "int64", "int32", "int16", "int8", "uint", "uint64", "uint32", "uint16", "uint8", "bool", "string", "address", "error":
+		return true
+	}
+	return false
+}
+
+// Plan lists the calls to make on a version: every exported crossing
+// function whose parameters plumb can fill, from every persona, with each
+// set of arguments. Functions that change things come first; the list is cut
+// at max calls.
+func Plan(sh *analyze.Shape, personas []Persona, max int) (calls []Call, skipped []string) {
+	type cand struct {
+		f      *analyze.Func
+		params []string
+		weight int
+	}
+	var cands []cand
+	keys := make([]string, 0, len(sh.Funcs))
+	for k := range sh.Funcs {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		f := sh.Funcs[k]
+		if !f.Exported || f.Recv != "" || !f.Crossing || f.Name == "init" || f.Name == "Render" || f.Approx || !identRe.MatchString(f.Name) {
+			continue
+		}
+		params, _ := splitSig(f.Sig)
+		if len(params) == 0 || params[0] != "realm" {
+			continue
+		}
+		ok := true
+		for _, p := range params[1:] {
+			if _, known := argValues[normType(p)]; !known {
+				skipped = append(skipped, fmt.Sprintf("%s (takes %s)", f.Name, p))
+				ok = false
+				break
+			}
+		}
+		if !ok {
+			continue
+		}
+		w := 0
+		if len(f.Guards) > 0 {
+			w += 2
+		}
+		if f.CoinSites > 0 || f.Calls["Transfer"] || f.Calls["Mint"] {
+			w += 3
+		}
+		if len(f.Assigns) > 0 {
+			w++
+		}
+		cands = append(cands, cand{f, params[1:], w})
+	}
+	sort.SliceStable(cands, func(i, j int) bool { return cands[i].weight > cands[j].weight })
+	for _, c := range cands {
+		sets := argSets
+		if len(c.params) == 0 {
+			sets = []string{"none"}
+		} else if !hasSigned(c.params) {
+			sets = argSets[:3]
+		}
+		var batch []Call
+		for _, pe := range personas {
+			for _, set := range sets {
+				var args []string
+				for _, p := range c.params {
+					args = append(args, argFor(normType(p), set, pe))
+				}
+				send := int64(0)
+				if c.f.Calls["OriginSend"] {
+					send = 1000
+				}
+				batch = append(batch, Call{Key: c.f.Name + "|" + pe.Name + "|" + set, Func: c.f.Name, Persona: pe, Args: args, ArgSet: set, Send: send})
+			}
+		}
+		if max > 0 && len(calls)+len(batch) > max {
+			skipped = append(skipped, c.f.Name+" (call limit reached)")
+			continue
+		}
+		calls = append(calls, batch...)
+	}
+	return
+}
+
+func hasSigned(params []string) bool {
+	for _, p := range params {
+		if v, ok := argValues[normType(p)]; ok && strings.HasPrefix(v["negative"], "-") {
+			return true
+		}
+	}
+	return false
+}
+
+func argFor(t, set string, pe Persona) string {
+	if t == "address" {
+		switch set {
+		case "typical", "none":
+			a := pe.Addr
+			if a == "" {
+				a = FakeAddr("stranger")
+			}
+			return `address("` + a + `")`
+		case "zero":
+			return `address("")`
+		case "large":
+			return `address("` + FakeAddr("someone-else") + `")`
+		default:
+			return `address("` + FakeAddr("stranger") + `")`
+		}
+	}
+	return argValues[t][set]
+}
+
+// Run simulates both versions with the same personas and compares them.
+func Run(ctx context.Context, cfg Config, old, nw *Version) (*Result, error) {
+	if cfg.Gno == "" {
+		p, err := exec.LookPath("gno")
+		if err != nil {
+			return nil, errors.New("the gno command was not found; install it (the version that matches the chain) or pass -gno")
+		}
+		cfg.Gno = p
+	}
+	if cfg.Timeout == 0 {
+		cfg.Timeout = 3 * time.Minute
+	}
+	if cfg.MaxCalls == 0 {
+		cfg.MaxCalls = 160
+	}
+	// Both versions start from the same coins, so amounts compare.
+	common := int64(DefaultCoins)
+	for _, v := range []*Version{old, nw} {
+		if v.Coins > common {
+			common = v.Coins
+		}
+	}
+	old.Coins, nw.Coins = common, common
+	personas := Personas(old, nw)
+	res := &Result{Personas: personas, Gno: cfg.Gno}
+	work := cfg.Keep
+	if work == "" {
+		var err error
+		work, err = os.MkdirTemp("", "plumb-sim-")
+		if err != nil {
+			return nil, err
+		}
+		defer os.RemoveAll(work)
+	}
+	for _, v := range []*Version{old, nw} {
+		calls, skipped := Plan(v.Shape, personas, cfg.MaxCalls)
+		side := runVersion(ctx, cfg, filepath.Join(work, v.Label), v, calls)
+		side.Skipped = append(side.Skipped, skipped...)
+		if v == old {
+			res.Old = side
+		} else {
+			res.New = side
+		}
+		res.Calls += len(calls)
+	}
+	res.Diffs = Compare(res.Old, res.New, old, nw)
+	return res, nil
+}
+
+// Personas: who calls. The deployer is gno test's default origin (it ran
+// init); admins are the addresses the chain holds in variables in charge
+// (or written in the code); a stranger; and a stranger going through
+// another realm.
+func Personas(old, nw *Version) []Persona {
+	ps := []Persona{{Name: "deployer", Detail: "the account that deployed the realm in the run (it ran init)"}}
+	seen := map[string]bool{}
+	for _, v := range []*Version{old, nw} {
+		if v == nil || v.Shape == nil {
+			continue
+		}
+		for _, n := range v.Shape.WatchList() {
+			if v.Shape.Charge(n) == "" {
+				continue
+			}
+			a := v.State[n]
+			if !addrRe.MatchString(a) {
+				if val := v.Shape.Vars[n]; val != nil {
+					if m := analyze.AddrRe.FindString(val.Text); m != "" {
+						a = m
+					}
+				}
+			}
+			if addrRe.MatchString(a) && !seen[a] && len(seen) < 2 {
+				seen[a] = true
+				ps = append(ps, Persona{Name: "admin:" + n, Addr: a, Detail: fmt.Sprintf("%s, the address in %s", a, n)})
+			}
+		}
+	}
+	s := FakeAddr("stranger")
+	ps = append(ps, Persona{Name: "stranger", Addr: s, Detail: s + ", an account with no role"},
+		Persona{Name: "realm", Addr: s, Realm: OtherRealm, Detail: "the stranger calling through another realm, " + OtherRealm})
+	return ps
+}
+
+// style is the dialect of the gno command: how a crossing call is written
+// and how balances are read.
+type style struct {
+	name     string
+	mainSig  string // "main(cur realm)" or "main()"
+	crossArg string // "cross(cur)" or "cross"
+	coins    string // expression with %s for the address
+}
+
+var styles = []style{
+	{"cross(cur), NewReadonlyBanker", "main(cur realm)", "cross(cur)", "banker.NewReadonlyBanker().GetCoins(%s).String()"},
+	{"cross(cur), NewBanker(Readonly)", "main(cur realm)", "cross(cur)", "banker.NewBanker(banker.BankerTypeReadonly).GetCoins(%s).String()"},
+	{"cross, NewBanker(Readonly)", "main()", "cross", "banker.NewBanker(banker.BankerTypeReadonly).GetCoins(%s).String()"},
+}
+
+func runVersion(ctx context.Context, cfg Config, ws string, v *Version, calls []Call) *Side {
+	side := &Side{Label: v.Label, Outcomes: map[string]*Outcome{}, StateFrom: v.StateFrom}
+	if err := writeWorkspace(ws, v, side); err != nil {
+		side.BuildErr = err.Error()
+		return side
+	}
+	realmAddr := source.RealmAddress(v.Path)
+	coins := v.Coins
+	if coins < DefaultCoins {
+		coins = DefaultCoins
+	}
+	side.Coins = coins
+	var lastErr string
+	for _, st := range styles {
+		// A probe: the package and one file in this dialect must type-check.
+		pdir := filepath.Join(ws, "pkg")
+		clearFiletests(pdir)
+		var probe Call
+		if len(calls) > 0 {
+			probe = calls[0]
+		}
+		if err := os.WriteFile(filepath.Join(pdir, "z_plumb_probe_filetest.gno"), []byte(filetest("probe", v.Path, realmAddr, coins, probe, st, true)), 0o644); err != nil {
+			side.BuildErr = err.Error()
+			return side
+		}
+		out, _ := runGno(ctx, cfg, ws)
+		pb, _ := os.ReadFile(filepath.Join(pdir, "z_plumb_probe_filetest.gno"))
+		if strings.Contains(string(pb), "\n// Output:\n") && !strings.Contains(string(pb), "\n// Error:\n") {
+			side.Style = st.name
+			break
+		}
+		lastErr = out
+		if i := strings.Index(string(pb), "\n// Error:\n"); i >= 0 {
+			lastErr = directive(string(pb)[i+len("\n// Error:\n"):]) + " / " + out
+		}
+	}
+	clearFiletests(filepath.Join(ws, "pkg"))
+	if side.Style == "" {
+		side.BuildErr = "the gno command could not build this version with the simulation's calls: " + firstLines(lastErr, 6)
+		return side
+	}
+	side.Built = true
+	var st style
+	for _, s := range styles {
+		if s.name == side.Style {
+			st = s
+		}
+	}
+	names := map[string]Call{}
+	for i, c := range calls {
+		id := fmt.Sprintf("z%04d", i)
+		names[id] = c
+		if err := os.WriteFile(filepath.Join(ws, "pkg", "z_plumb_"+id+"_filetest.gno"), []byte(filetest(id, v.Path, realmAddr, coins, c, st, false)), 0o644); err != nil {
+			side.BuildErr = err.Error()
+			return side
+		}
+	}
+	// One generated file that does not type-check stops the whole batch:
+	// set such files aside and run again (a few rounds at most).
+	broken := map[string]string{}
+	var out string
+	for round := 0; round < 4; round++ {
+		var err error
+		out, err = runGno(ctx, cfg, ws)
+		if err != nil && ctx.Err() != nil {
+			side.BuildErr = "the run was stopped: " + ctx.Err().Error()
+			break
+		}
+		bad := typeErrFiles(out)
+		if len(bad) == 0 {
+			break
+		}
+		for id, msg := range bad {
+			broken[id] = msg
+			os.Remove(filepath.Join(ws, "pkg", "z_plumb_"+id+"_filetest.gno"))
+		}
+	}
+	for id, c := range names {
+		o := &Outcome{Call: c}
+		if msg, bad := broken[id]; bad {
+			o.Error = "the generated call did not build: " + msg
+			side.Outcomes[c.Key] = o
+			continue
+		}
+		b, rerr := os.ReadFile(filepath.Join(ws, "pkg", "z_plumb_"+id+"_filetest.gno"))
+		switch {
+		case rerr != nil:
+			o.Error = "could not read the run's result"
+		case len(b) > 1<<20:
+			o.Error = "the run's result was too large"
+		default:
+			parseOutcome(o, string(b))
+		}
+		if !o.Ran && o.Error == "" {
+			if line := lineFor(out, "z_plumb_"+id+"_filetest.gno"); line != "" {
+				o.Error = "did not run: " + line
+			} else {
+				o.Error = "did not run"
+			}
+		}
+		side.Outcomes[c.Key] = o
+	}
+	return side
+}
+
+// OtherRealm names, in reports, the realm between the stranger and the
+// target in the "realm" persona's calls. In the run it is the test file's own
+// realm: a crossing function declared there calls the target, so the target
+// sees a realm, not a user, as its caller.
+const OtherRealm = "a realm in between (the test's own)"
+
+var typeErrRe = regexp.MustCompile(`(?m)z_plumb_(z[0-9]{4})_filetest\.gno:[0-9:]+ (.*)$`)
+
+// typeErrFiles lists the generated files the gno command refused to build.
+func typeErrFiles(out string) map[string]string {
+	bad := map[string]string{}
+	for _, m := range typeErrRe.FindAllStringSubmatch(out, -1) {
+		if _, seen := bad[m[1]]; !seen {
+			bad[m[1]] = clip(m[2], 200)
+		}
+	}
+	return bad
+}
+
+func clearFiletests(dir string) {
+	ents, _ := os.ReadDir(dir)
+	for _, e := range ents {
+		if strings.HasPrefix(e.Name(), "z_plumb_") {
+			os.Remove(filepath.Join(dir, e.Name()))
+		}
+	}
+}
+
+func runGno(ctx context.Context, cfg Config, ws string) (string, error) {
+	c, cancel := context.WithTimeout(ctx, cfg.Timeout)
+	defer cancel()
+	cmd := exec.CommandContext(c, cfg.Gno, "test", "-update-golden-tests", "./pkg")
+	cmd.Dir = ws
+	home := filepath.Join(ws, ".gnohome")
+	os.MkdirAll(home, 0o700)
+	env := []string{"GNOHOME=" + home, "HOME=" + home, "PATH=" + os.Getenv("PATH")}
+	if cfg.GnoRoot != "" {
+		env = append(env, "GNOROOT="+cfg.GnoRoot)
+	} else if r := os.Getenv("GNOROOT"); r != "" {
+		env = append(env, "GNOROOT="+r)
+	}
+	cmd.Env = env
+	var buf bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &buf, &buf
+	err := cmd.Run()
+	out := buf.String()
+	if len(out) > 1<<20 {
+		out = out[:1<<20]
+	}
+	return out, err
+}
+
+func writeWorkspace(ws string, v *Version, side *Side) error {
+	if !pathRe.MatchString(v.Path) || strings.Contains(v.Path, "..") {
+		return fmt.Errorf("refusing an odd package path %q", v.Path)
+	}
+	if err := os.MkdirAll(filepath.Join(ws, "pkg"), 0o755); err != nil {
+		return err
+	}
+	if err := os.WriteFile(filepath.Join(ws, "gnowork.toml"), nil, 0o644); err != nil {
+		return err
+	}
+	pkgName := ""
+	for name, src := range v.Files {
+		if !safeFile(name) || analyze.IsTestFile(name) {
+			continue
+		}
+		if name == "gnomod.toml" {
+			continue
+		}
+		if m := pkgLineRe.FindStringSubmatch(src); m != nil && pkgName == "" {
+			pkgName = m[1]
+		}
+		if err := os.WriteFile(filepath.Join(ws, "pkg", name), []byte(src), 0o644); err != nil {
+			return err
+		}
+	}
+	if pkgName == "" {
+		return errors.New("no package clause found")
+	}
+	if err := os.WriteFile(filepath.Join(ws, "pkg", "gnomod.toml"), []byte(gnomod(v.Path, v.Files["gnomod.toml"])), 0o644); err != nil {
+		return err
+	}
+	for p, files := range v.Deps {
+		if !pathRe.MatchString(p) || strings.Contains(p, "..") {
+			continue
+		}
+		dir := filepath.Join(ws, "deps", filepath.FromSlash(p))
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			return err
+		}
+		for name, src := range files {
+			if !safeFile(name) || analyze.IsTestFile(name) || name == "gnomod.toml" {
+				continue
+			}
+			if err := os.WriteFile(filepath.Join(dir, name), []byte(src), 0o644); err != nil {
+				return err
+			}
+		}
+		os.WriteFile(filepath.Join(dir, "gnomod.toml"), []byte(gnomod(p, files["gnomod.toml"])), 0o644)
+	}
+	// Copy simple on-chain values in with one more init, run last.
+	var lines []string
+	for _, n := range sortedKeys(v.State) {
+		lit, ok := literalFor(v.Shape, n, v.State[n])
+		if !ok {
+			side.NotCopied = append(side.NotCopied, n)
+			continue
+		}
+		lines = append(lines, "\t"+n+" = "+lit)
+		side.Copied = append(side.Copied, n)
+	}
+	if len(lines) > 0 {
+		src := "package " + pkgName + "\n\n// Written by plumb's simulation: values copied from the chain.\nfunc init() {\n" + strings.Join(lines, "\n") + "\n}\n"
+		if err := os.WriteFile(filepath.Join(ws, "pkg", "zzzz_plumb_state.gno"), []byte(src), 0o644); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// harnessErrRe: an error located in plumb's own generated file.
+var harnessErrRe = regexp.MustCompile(`gno\.land/r/plumb/sim/plumbsim[0-9a-z]+/z_plumb_`)
+
+var gnoVerRe = regexp.MustCompile(`(?m)^gno\s*=\s*"([0-9.]+)"`)
+
+func gnomod(path, orig string) string {
+	s := "module = " + strconv.Quote(path) + "\n"
+	if m := gnoVerRe.FindStringSubmatch(orig); m != nil {
+		s += "gno = " + strconv.Quote(m[1]) + "\n"
+	} else {
+		s += "gno = \"0.9\"\n"
+	}
+	return s
+}
+
+func safeFile(name string) bool {
+	if name == "" || strings.ContainsAny(name, "/\\") || strings.HasPrefix(name, ".") || !source.IsPackageFile(name) {
+		return false
+	}
+	for _, r := range name {
+		if r < 0x20 || r == 0x7f || r > 0x7e {
+			return false
+		}
+	}
+	return true
+}
+
+// literalFor writes a chain value as a Gno literal for a variable whose type
+// plumb can tell, or reports false.
+func literalFor(sh *analyze.Shape, name, val string) (string, bool) {
+	v := sh.Vars[name]
+	if v == nil || !identRe.MatchString(name) || strings.HasPrefix(val, "(") {
+		return "", false
+	}
+	t := normType(v.Type)
+	if t == "" {
+		switch {
+		case strings.HasPrefix(v.Text, "address(") || strings.HasPrefix(v.Text, "std.Address("):
+			t = "address"
+		case strings.HasPrefix(v.Text, `"`):
+			t = "string"
+		case v.Text == "true" || v.Text == "false":
+			t = "bool"
+		case intRe.MatchString(strings.ReplaceAll(v.Text, "_", "")):
+			t = "int"
+		}
+	}
+	switch t {
+	case "address":
+		if addrRe.MatchString(val) {
+			return `address("` + val + `")`, true
+		}
+	case "string":
+		return strconv.Quote(val), true
+	case "bool":
+		if val == "true" || val == "false" {
+			return val, true
+		}
+	case "int", "int64", "int32", "uint", "uint64", "uint32":
+		if intRe.MatchString(val) {
+			return val, true
+		}
+	}
+	return "", false
+}
+
+func filetest(id, pkgPath, realmAddr string, coins int64, c Call, st style, probe bool) string {
+	var b strings.Builder
+	pkg := "plumbsim" + strings.TrimPrefix(id, "z")
+	imp := fmt.Sprintf("\ttarget %q\n", pkgPath)
+	fmt.Fprintf(&b, "// PKGPATH: gno.land/r/plumb/sim/%s\n\npackage %s\n\nimport (\n\t\"chain\"\n\t\"chain/banker\"\n\t\"testing\"\n\n%s)\n\n", pkg, pkg, imp)
+	fmt.Fprintf(&b, "func coins(a address) string { return %s }\n\n", fmt.Sprintf(st.coins, "a"))
+	if c.Persona.Realm != "" && !probe {
+		fmt.Fprintf(&b, "func viaRealm(cur realm) {\n\ttarget.%s(%s)\n}\n\n", c.Func, strings.Join(append([]string{fwdCross(st)}, c.Args...), ", "))
+	}
+	fmt.Fprintf(&b, "func %s {\n", st.mainSig)
+	fmt.Fprintf(&b, "\tplumbRealm := address(%q)\n", realmAddr)
+	if probe {
+		fmt.Fprintf(&b, "\tprintln(\"PLUMB-PROBE\", coins(plumbRealm))\n")
+		if c.Func != "" {
+			fmt.Fprintf(&b, "\tif false {\n\t\ttarget.%s(%s)\n\t}\n", c.Func, strings.Join(append([]string{st.crossArg}, c.Args...), ", "))
+		}
+		b.WriteString("\t_ = testing.SetRealm\n\t_ = chain.Coins{}\n}\n")
+		return b.String()
+	}
+	fmt.Fprintf(&b, "\ttesting.IssueCoins(plumbRealm, chain.Coins{{\"ugnot\", %d}})\n", coins)
+	if c.Persona.Addr != "" {
+		fmt.Fprintf(&b, "\tplumbCaller := address(%q)\n\ttesting.IssueCoins(plumbCaller, chain.Coins{{\"ugnot\", 1000000}})\n\ttesting.SetOriginCaller(plumbCaller)\n", c.Persona.Addr)
+	} else {
+		b.WriteString("\tplumbCaller := address(\"\")\n")
+	}
+
+	if c.Send > 0 {
+		fmt.Fprintf(&b, "\ttesting.IssueCoins(plumbRealm, chain.Coins{{\"ugnot\", %d}})\n\ttesting.SetOriginSend(chain.Coins{{\"ugnot\", %d}})\n", c.Send, c.Send)
+	}
+	if c.Persona.Realm != "" {
+		fmt.Fprintf(&b, "\tviaRealm(%s)\n", st.crossArg)
+	} else {
+		fmt.Fprintf(&b, "\ttarget.%s(%s)\n", c.Func, strings.Join(append([]string{st.crossArg}, c.Args...), ", "))
+	}
+	b.WriteString("\tprintln(\"PLUMB-REALM\", coins(plumbRealm))\n\tif plumbCaller != address(\"\") {\n\t\tprintln(\"PLUMB-CALLER\", coins(plumbCaller))\n\t}\n}\n")
+	return b.String()
+}
+
+// fwdCross: the cross argument inside a crossing function of the test file.
+func fwdCross(st style) string {
+	if st.crossArg == "cross" {
+		return "cross"
+	}
+	return "cross(cur)"
+}
+
+func parseOutcome(o *Outcome, src string) {
+	if i := strings.Index(src, "\n// Error:\n"); i >= 0 {
+		msg := strings.TrimSpace(directive(src[i+len("\n// Error:\n"):]))
+		if harnessErrRe.MatchString(msg) {
+			// The generated file itself failed, not the realm.
+			o.Error = "the generated call did not build: " + clip(msg, 200)
+			return
+		}
+		o.Ran, o.OK = true, false
+		o.Error = msg
+		return
+	}
+	if i := strings.Index(src, "\n// Output:\n"); i >= 0 {
+		o.Ran, o.OK = true, true
+		for _, l := range strings.Split(directive(src[i+len("\n// Output:\n"):]), "\n") {
+			switch {
+			case strings.HasPrefix(l, "PLUMB-REALM "):
+				o.RealmAfter = strings.TrimPrefix(l, "PLUMB-REALM ")
+			case strings.HasPrefix(l, "PLUMB-CALLER "):
+				o.CallerAfter = strings.TrimPrefix(l, "PLUMB-CALLER ")
+			}
+		}
+	}
+}
+
+// directive reads the "// " lines that follow a directive.
+func directive(s string) string {
+	var out []string
+	for _, l := range strings.Split(s, "\n") {
+		if !strings.HasPrefix(l, "//") {
+			break
+		}
+		out = append(out, strings.TrimPrefix(strings.TrimPrefix(l, "//"), " "))
+		if len(out) > 40 {
+			break
+		}
+	}
+	return strings.Join(out, "\n")
+}
+
+func lineFor(out, name string) string {
+	for _, l := range strings.Split(out, "\n") {
+		if strings.Contains(l, name) {
+			return clip(strings.TrimSpace(l), 200)
+		}
+	}
+	return ""
+}
+
+func firstLines(s string, n int) string {
+	ls := strings.Split(strings.TrimSpace(s), "\n")
+	if len(ls) > n {
+		ls = ls[:n]
+	}
+	return clip(strings.Join(ls, " / "), 600)
+}
+
+func clip(s string, n int) string {
+	if len(s) > n {
+		return s[:n] + "…"
+	}
+	return s
+}
+
+func ugnot(s string) (int64, bool) {
+	if s == "" {
+		return 0, true
+	}
+	m := coinRe.FindStringSubmatch(s)
+	if m == nil {
+		return 0, false
+	}
+	v, err := strconv.ParseInt(m[1], 10, 64)
+	return v, err == nil
+}
+
+func sortedKeys[V any](m map[string]V) []string {
+	out := make([]string, 0, len(m))
+	for k := range m {
+		out = append(out, k)
+	}
+	sort.Strings(out)
+	return out
+}

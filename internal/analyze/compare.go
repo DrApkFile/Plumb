@@ -1008,6 +1008,10 @@ func compareInits(add func(Finding), old, new *Shape) {
 		if had && ov == val {
 			continue
 		}
+		// Moved from the variable's declaration into init, same value.
+		if v := old.Vars[root]; !had && target == root && v != nil && normCode(v.Text) == val {
+			continue
+		}
 		if chargeRe.MatchString(target) || chargeWhy(old, new, root) != "" {
 			file, line := n.File, n.Line
 			for _, f := range new.Inits() {

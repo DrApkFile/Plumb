@@ -22,6 +22,7 @@ import (
 
 	"github.com/DrApkFile/plumb/internal/analyze"
 	"github.com/DrApkFile/plumb/internal/report"
+	"github.com/DrApkFile/plumb/internal/sim"
 	"github.com/DrApkFile/plumb/internal/source"
 )
 
@@ -85,6 +86,11 @@ func run(args []string, stdout, stderr io.Writer) (code int) {
 	height := fs.Int64("height", 0, "read on-chain packages at this block height (0 = latest)")
 	timeout := fs.Duration("timeout", 60*time.Second, "time limit for reading from the node")
 	showVersion := fs.Bool("version", false, "print the version and exit")
+	readState := fs.Bool("state", true, "for on-chain realms, also show the coins they hold and current values of who is in charge, fees, limits and pause switches (read-only queries)")
+	simulate := fs.Bool("simulate", false, "also run both versions in a local GnoVM with generated calls from several callers, and report what behaves differently (needs the gno command; nothing is signed or sent)")
+	gnoBin := fs.String("gno", "", "gno command used by -simulate (default: gno on PATH); use the version that matches the chain")
+	simCalls := fs.Int("sim-calls", 160, "most generated calls per version for -simulate")
+	simKeep := fs.String("sim-keep", "", "keep the simulation's work folder at this path (for reading the generated tests)")
 	depsMode := fs.String("deps", "auto", "read imported packages to follow checks and payments into them: auto (a local package tree, or the node when a version is on chain), node, off, or a folder laid out like gno's examples/")
 
 	// Allow flags before, between and after the two positional arguments;
@@ -179,6 +185,9 @@ func run(args []string, stdout, stderr io.Writer) (code int) {
 	}
 
 	opts := report.Options{Context: *ctxLines, IncludeTests: *tests, Tool: toolName, Version: version, Node: *remote, Height: *height, DepsCtx: ctx}
+	if *readState {
+		opts.State = client
+	}
 	switch *depsMode {
 	case "off":
 		opts.DepsHint = "-deps off"
@@ -198,6 +207,19 @@ func run(args []string, stdout, stderr io.Writer) (code int) {
 		opts.Deps = &source.Deps{Client: client, Trees: []string{*depsMode}}
 	}
 	res := report.Build(oldP, newP, opts)
+	if *simulate {
+		if *simCalls < 1 || *simCalls > 2000 {
+			fmt.Fprintf(stderr, "%s: -sim-calls must be between 1 and 2000\n", toolName)
+			return exitUsage
+		}
+		sctx, scancel := context.WithTimeout(context.Background(), *timeout+10*time.Minute)
+		defer scancel()
+		d := opts.Deps
+		if d == nil {
+			d = &source.Deps{Client: client, UseNode: oldP.Remote || newP.Remote}
+		}
+		report.Simulate(sctx, res, oldP, newP, d, sim.Config{Gno: *gnoBin, MaxCalls: *simCalls, Keep: *simKeep})
+	}
 	switch *format {
 	case "json":
 		if err := report.JSON(stdout, res, *summary); err != nil {
