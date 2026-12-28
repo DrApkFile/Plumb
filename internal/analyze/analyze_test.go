@@ -3,10 +3,12 @@ package analyze
 import (
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
 
-	"github.com/DrApkFile/tofauti/internal/source"
+	"github.com/DrApkFile/plumb/internal/source"
 )
 
 func load(t *testing.T, dir string) *Shape {
@@ -52,16 +54,16 @@ func TestCompareVault(t *testing.T) {
 	// Exactly these, in this order. Nothing for Deposit (a renamed local and
 	// a new call into an imported realm), Balance or Render (unchanged).
 	want := []string{
-		"high TF06 Withdraw",       // owner check gone
-		"high TF01 EmergencySweep", // new function that moves coins
-		"high TF08 ",               // new hard-coded address
-		"high TF04 Bump",           // stopped crossing
-		"medium TF07 ",             // imports a realm
-		"medium TF09 ",             // FeeBps 30 -> 300
-		"medium TF10 ",             // exported *avl.Tree
-		"medium TF01 Use",          // new callable function
-		"medium TF11 Use",          // caller-supplied hook
-		"low TF07 ",                // imports avl
+		"high PL06 Withdraw",       // owner check gone
+		"high PL01 EmergencySweep", // new function that moves coins
+		"high PL08 ",               // new hard-coded address
+		"high PL04 Bump",           // stopped crossing
+		"medium PL07 ",             // imports a realm
+		"medium PL09 ",             // FeeBps 30 -> 300
+		"medium PL10 ",             // exported *avl.Tree
+		"medium PL01 Use",          // new callable function
+		"medium PL11 Use",          // caller-supplied hook
+		"low PL07 ",                // imports avl
 	}
 	if strings.Join(got, "\n") != strings.Join(want, "\n") {
 		t.Fatalf("findings:\n  %s\nwant:\n  %s", strings.Join(got, "\n  "), strings.Join(want, "\n  "))
@@ -104,12 +106,12 @@ type Store struct{}
 	for _, f := range Compare(old, nw) {
 		have[key(f)] = true
 	}
-	for _, m := range []string{"medium TF03 Pay", "medium TF02 Gone"} {
+	for _, m := range []string{"low PL03 Pay", "low PL02 Gone"} {
 		if !have[m] {
 			t.Errorf("missing %q, have %v", m, have)
 		}
 	}
-	if have["medium TF03 Store.Get"] {
+	if have["low PL03 Store.Get"] {
 		t.Error("unchanged method reported")
 	}
 }
@@ -148,7 +150,7 @@ func TestFallbackScanner(t *testing.T) {
 			t.Errorf("finding from fallback not marked approximate: %+v", f)
 		}
 	}
-	for _, m := range []string{"high TF06 Withdraw", "high TF05 Withdraw", "medium TF01 Steal", "medium TF11 Steal", "medium TF09 ", "info TF13 "} {
+	for _, m := range []string{"high PL06 Withdraw", "high PL05 Withdraw", "medium PL01 Steal", "medium PL11 Steal", "medium PL09 ", "info PL13 "} {
 		if !have[m] {
 			t.Errorf("missing %q, have %v", m, have)
 		}
@@ -200,19 +202,119 @@ func Withdraw2() int { n := count; return n }
 	for _, f := range Compare(old, nw) {
 		have[f.Rule+" "+f.Func] = f.Severity
 	}
-	if have["TF01 Total"] != Low {
-		t.Errorf("new getter should be low, got %v", have["TF01 Total"])
+	if have["PL01 Total"] != Low {
+		t.Errorf("new getter should be low, got %v", have["PL01 Total"])
 	}
-	if have["TF01 Withdraw2"] != Low {
-		t.Errorf("admin-sounding getter should stay low, got %v", have["TF01 Withdraw2"])
+	if have["PL01 Withdraw2"] != Low {
+		t.Errorf("admin-sounding getter should stay low, got %v", have["PL01 Withdraw2"])
 	}
-	if have["TF01 Reset"] != Medium {
-		t.Errorf("new uncrossed writer should be medium, got %v", have["TF01 Reset"])
+	if have["PL01 Reset"] != Medium {
+		t.Errorf("new uncrossed writer should be medium, got %v", have["PL01 Reset"])
 	}
-	if have["TF04 Touch"] != High {
-		t.Errorf("function that starts writing state without crossing should be high, got %v (all: %v)", have["TF04 Touch"], have)
+	if have["PL04 Touch"] != High {
+		t.Errorf("function that starts writing state without crossing should be high, got %v (all: %v)", have["PL04 Touch"], have)
 	}
-	if _, ok := have["TF01 Count"]; ok {
+	if _, ok := have["PL01 Count"]; ok {
 		t.Error("unchanged getter reported")
 	}
 }
+
+// Results must not depend on map iteration order.
+func TestDeterministic(t *testing.T) {
+	old, nw := load(t, "vault/v1"), load(t, "vault/v2")
+	first := Compare(old, nw)
+	for i := 0; i < 50; i++ {
+		again := Compare(load(t, "vault/v1"), load(t, "vault/v2"))
+		if len(again) != len(first) {
+			t.Fatalf("run %d gave %d findings, first gave %d", i, len(again), len(first))
+		}
+		for j := range again {
+			if again[j] != first[j] {
+				t.Fatalf("run %d differs at %d: %+v vs %+v", i, j, again[j], first[j])
+			}
+		}
+	}
+}
+
+// The cur.Previous() idiom and an error that says "unauthorized" both mark a
+// guard; moving the guard into a helper is not a removal.
+func TestGuardsCurPreviousAndHelpers(t *testing.T) {
+	old := Extract("gno.land/r/x/y", map[string]string{"y.gno": `package y
+var posts = map[string]*Post{}
+func Edit(cur realm, id, text string) error {
+	p := posts[id]
+	if cur.Previous().Address() != p.author {
+		return ErrUnauthorized
+	}
+	p.text = text
+	return nil
+}
+`}, "")
+	moved := Extract("gno.land/r/x/y", map[string]string{"y.gno": `package y
+var posts = map[string]*Post{}
+func Edit(cur realm, id, text string) error {
+	p := posts[id]
+	if err := mustOwn(cur, p); err != nil {
+		return err
+	}
+	p.text = text
+	return nil
+}
+func mustOwn(cur realm, p *Post) error {
+	if cur.Previous().Address() != p.author {
+		return ErrUnauthorized
+	}
+	return nil
+}
+`}, "")
+	gone := Extract("gno.land/r/x/y", map[string]string{"y.gno": `package y
+var posts = map[string]*Post{}
+func Edit(cur realm, id, text string) error {
+	p := posts[id]
+	p.text = text
+	return nil
+}
+`}, "")
+	for _, f := range Compare(old, moved) {
+		if f.Rule == RuleAuthRemoved {
+			t.Errorf("check moved into a helper reported as removed: %+v", f)
+		}
+	}
+	found := false
+	for _, f := range Compare(old, gone) {
+		if f.Rule == RuleAuthRemoved && f.Severity == High && f.Func == "Edit" {
+			found = true
+		}
+	}
+	if !found {
+		t.Error("removed cur.Previous() author check not reported as high")
+	}
+}
+
+// A package with thousands of functions calling each other must still be
+// compared quickly (the helper walk is indexed, not a scan per call).
+func TestLargePackageIsFast(t *testing.T) {
+	var a, b strings.Builder
+	a.WriteString("package y\nvar n int\n")
+	b.WriteString("package y\nvar n int\n")
+	for i := 0; i < 3000; i++ {
+		body := ""
+		for j := 1; j <= 20; j++ {
+			body += "f" + itoa((i+j)%3000) + "(cur)\n"
+		}
+		line := "func F" + itoa(i) + "(cur realm) {\nif caller != owner { panic(1) }\n" + body + "n++\n}\nfunc f" + itoa(i) + "(cur realm) { F" + itoa(i) + "(cur) }\n"
+		a.WriteString(line)
+		if i%2 == 0 {
+			line = strings.Replace(line, "if caller != owner { panic(1) }\n", "", 1)
+		}
+		b.WriteString(line)
+	}
+	start := time.Now()
+	fs := Compare(Extract("gno.land/r/x/y", map[string]string{"y.gno": a.String()}, ""), Extract("gno.land/r/x/y", map[string]string{"y.gno": b.String()}, ""))
+	if d := time.Since(start); d > 20*time.Second {
+		t.Fatalf("took %v", d)
+	}
+	_ = fs
+}
+
+func itoa(i int) string { return strconv.Itoa(i) }

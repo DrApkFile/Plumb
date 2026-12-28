@@ -10,9 +10,9 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/DrApkFile/tofauti/internal/analyze"
-	"github.com/DrApkFile/tofauti/internal/diff"
-	"github.com/DrApkFile/tofauti/internal/source"
+	"github.com/DrApkFile/plumb/internal/analyze"
+	"github.com/DrApkFile/plumb/internal/diff"
+	"github.com/DrApkFile/plumb/internal/source"
 )
 
 // Side describes one of the two versions.
@@ -118,7 +118,7 @@ func Build(oldP, newP *source.Package, opt Options) *Result {
 	// A new version published by a different address than the old one.
 	if r.Old.Creator != "" && r.New.Creator != "" && r.Old.Creator != r.New.Creator {
 		r.Findings = append([]analyze.Finding{{
-			Severity: analyze.Medium, Level: "medium", Rule: "TF15", File: "gnomod.toml",
+			Severity: analyze.Medium, Level: "medium", Rule: "PL15", File: "gnomod.toml",
 			Title:  "Published by a different address",
 			Detail: fmt.Sprintf("The old version was deployed by %s and the new one by %s. Check that the new deployer is really the same team.", r.Old.Creator, r.New.Creator),
 		}}, r.Findings...)
@@ -132,7 +132,7 @@ func Build(oldP, newP *source.Package, opt Options) *Result {
 		body := newP.Files[fc.Name]
 		if loc := hiddenRe.FindStringIndex(body); loc != nil && !hiddenRe.MatchString(oldP.Files[fc.Name]) {
 			r.Findings = append([]analyze.Finding{{
-				Severity: analyze.High, Level: "high", Rule: "TF14", File: fc.Name,
+				Severity: analyze.High, Level: "high", Rule: "PL14", File: fc.Name,
 				Line:   1 + strings.Count(body[:loc[0]], "\n"),
 				Title:  "Hidden characters in source",
 				Detail: "This file has invisible or text-direction characters, which can make code read differently from how it runs. Look at the raw bytes.",

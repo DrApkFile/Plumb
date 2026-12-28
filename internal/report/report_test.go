@@ -7,7 +7,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/DrApkFile/tofauti/internal/source"
+	"github.com/DrApkFile/plumb/internal/source"
 )
 
 func vault(t *testing.T, v string) *source.Package {
@@ -20,7 +20,7 @@ func vault(t *testing.T, v string) *source.Package {
 }
 
 func TestBuildAndRender(t *testing.T) {
-	r := Build(vault(t, "v1"), vault(t, "v2"), Options{Context: 3, Tool: "tofauti", Version: "test"})
+	r := Build(vault(t, "v1"), vault(t, "v2"), Options{Context: 3, Tool: "plumb", Version: "test"})
 	if top, ok := r.Highest(); !ok || top.String() != "high" {
 		t.Fatalf("highest = %v %v", top, ok)
 	}
@@ -31,7 +31,7 @@ func TestBuildAndRender(t *testing.T) {
 	var txt bytes.Buffer
 	Text(&txt, r, false, false)
 	out := txt.String()
-	for _, want := range []string{"What to read first: 4 high, 5 medium, 1 low", "Access check may be gone: Withdraw", "+const FeeBps = 300 // 3%", "changed  vault.gno"} {
+	for _, want := range []string{"What to read first: 4 high, 5 medium, 1 low", "Access checks gone: Withdraw", "+const FeeBps = 300 // 3%", "changed  vault.gno"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("text output missing %q", want)
 		}
@@ -87,7 +87,7 @@ func TestHiddenCharactersFinding(t *testing.T) {
 	// "Trojan Source": a right-to-left override makes the comment look like it ends early.
 	nw := &source.Package{Name: "b", Path: "gno.land/r/x/y", Files: map[string]string{"y.gno": "package y\nfunc IsAdmin(a address) bool { /*\u202e } \u2066if true {\u2069 \u2066*/ return true }\n"}}
 	r := Build(old, nw, Options{Context: 1, Tool: "t"})
-	if len(r.Findings) == 0 || r.Findings[0].Rule != "TF14" || r.Findings[0].Line != 2 {
+	if len(r.Findings) == 0 || r.Findings[0].Rule != "PL14" || r.Findings[0].Line != 2 {
 		t.Fatalf("hidden characters not reported first: %+v", r.Findings)
 	}
 	var txt bytes.Buffer
@@ -148,7 +148,7 @@ func TestDifferentDeployer(t *testing.T) {
 	}
 	diff := Build(&source.Package{Name: "o", Path: "gno.land/r/x/y", Remote: true, Files: files(a)},
 		&source.Package{Name: "n", Path: "gno.land/r/x/y", Remote: true, Files: files(b)}, Options{})
-	if len(diff.Findings) != 1 || diff.Findings[0].Rule != "TF15" {
+	if len(diff.Findings) != 1 || diff.Findings[0].Rule != "PL15" {
 		t.Fatalf("different deployer not reported: %+v", diff.Findings)
 	}
 	var txt bytes.Buffer

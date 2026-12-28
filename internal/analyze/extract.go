@@ -30,6 +30,7 @@ type Func struct {
 	Idents    map[string]bool // identifiers used in the body
 	Addrs     map[string]bool // address literals in the body
 	Assigns   map[string]bool // root names written to (x = .., x.f = .., x[k]++, x.Set(..))
+	Checks    []string        // guard checks: assert-style calls and `if <identity> { panic/return }`
 	Callback  bool            // takes a func-typed parameter
 	ReturnRef bool            // returns a pointer, slice or map
 	Approx    bool            // read by the fallback scanner, not the parser
@@ -62,9 +63,29 @@ type Shape struct {
 	Consts     map[string]*Value
 	Vars       map[string]*Value
 	Addrs      map[string]Loc
+	names      map[string][]*Func // bare function or method name -> functions, sorted by key
+
 	// Unparsed lists files the Go parser could not read (for example newer
 	// Gno syntax); their functions come from a simpler line scanner.
 	Unparsed []string
+}
+
+// byName indexes functions and methods by bare name (built once).
+func (s *Shape) byName() map[string][]*Func {
+	if s.names != nil {
+		return s.names
+	}
+	s.names = map[string][]*Func{}
+	keys := make([]string, 0, len(s.Funcs))
+	for k := range s.Funcs {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		f := s.Funcs[k]
+		s.names[f.Name] = append(s.names[f.Name], f)
+	}
+	return s.names
 }
 
 // IsTestFile reports whether a file is a test or filetest, which never ship
@@ -233,19 +254,34 @@ func extractFile(info *Shape, fset *token.FileSet, f *ast.File, name, src string
 						if r := rootIdent(n.X); r != "" {
 							fn.Assigns[r] = true
 						}
+					case *ast.IfStmt:
+						if c := guardOf(n); c != "" {
+							fn.Checks = append(fn.Checks, c)
+						}
 					case *ast.CallExpr:
 						switch fun := n.Fun.(type) {
 						case *ast.Ident:
 							fn.Calls[fun.Name] = true
+							if CheckCallRe.MatchString(fun.Name) {
+								fn.Checks = append(fn.Checks, fun.Name+"()")
+							}
 							if fun.Name == "delete" && len(n.Args) > 0 {
 								if r := rootIdent(n.Args[0]); r != "" {
 									fn.Assigns[r] = true
 								}
 							}
 						case *ast.SelectorExpr:
-							fn.Calls[fun.Sel.Name] = true
+							name := fun.Sel.Name
+							// A read-only banker only reads balances.
+							if name == "NewBanker" && len(n.Args) > 0 && strings.Contains(text(n.Args[0]), "Readonly") {
+								name = "NewBankerReadonly"
+							}
+							fn.Calls[name] = true
 							if x, ok := fun.X.(*ast.Ident); ok {
-								fn.Calls[x.Name+"."+fun.Sel.Name] = true
+								fn.Calls[x.Name+"."+name] = true
+							}
+							if CheckCallRe.MatchString(name) {
+								fn.Checks = append(fn.Checks, name+"()")
 							}
 							if mutatorRe.MatchString(fun.Sel.Name) {
 								if r := rootIdent(fun.X); r != "" {
@@ -268,6 +304,72 @@ func extractFile(info *Shape, fset *token.FileSet, f *ast.File, name, src string
 			info.Funcs[fn.Key] = fn
 		}
 	}
+}
+
+// CheckCallRe: calls that guard a function (assert/require/only helpers,
+// permission wrappers, authz helpers).
+var CheckCallRe = regexp.MustCompile(`(?i)^(assert\w*|only\w+|require\w*|check(owner|admin|auth|caller|role|access|permission|member)\w*|isusercall|isorigincall|withpermission|haspermission|checkpermission|doby\w+|doas\w+|authorize\w*|mustbe\w+)$`)
+
+// identityRe: words that mark a condition as being about who is calling.
+var identityRe = regexp.MustCompile(`(?i)^(caller|sender|signer|owner|owners|admin|admins|authority|operator|guardian|governor|council|member|members|minter|whitelist|allowlist|previous|previousrealm|origincaller|currentrealm|isuser|isusercall|isorigincall|author|creator|poster)$|owner|admin|perm|role|caller|authori`)
+
+// refusalRe: an error or message that says the caller is not allowed.
+var refusalRe = regexp.MustCompile(`(?i)(unauthori|forbidden|notallowed|not allowed|permission|onlyowner|only the|access denied|notowner|not owner|notadmin)`)
+
+// guardOf returns a short name for an if-statement that refuses some callers:
+// its condition mentions who is calling, and its body panics or returns. The
+// name is the sorted identity words, so renaming a package (std -> runtime)
+// does not look like a removed check.
+func guardOf(n *ast.IfStmt) string {
+	words := map[string]bool{}
+	ast.Inspect(n.Cond, func(x ast.Node) bool {
+		switch t := x.(type) {
+		case *ast.Ident:
+			if identityRe.MatchString(t.Name) {
+				words[strings.ToLower(t.Name)] = true
+			}
+		case *ast.SelectorExpr:
+			if identityRe.MatchString(t.Sel.Name) {
+				words[strings.ToLower(t.Sel.Name)] = true
+			}
+		}
+		return true
+	})
+	stops, refuses := false, false
+	ast.Inspect(n.Body, func(x ast.Node) bool {
+		switch t := x.(type) {
+		case *ast.CallExpr:
+			if id, ok := t.Fun.(*ast.Ident); ok && id.Name == "panic" {
+				stops = true
+			}
+		case *ast.ReturnStmt:
+			stops = true
+		case *ast.Ident:
+			if refusalRe.MatchString(t.Name) {
+				refuses = true
+			}
+		case *ast.BasicLit:
+			if refusalRe.MatchString(t.Value) {
+				refuses = true
+			}
+		}
+		return true
+	})
+	if !stops {
+		return ""
+	}
+	if len(words) == 0 {
+		if !refuses {
+			return ""
+		}
+		words["refusal"] = true
+	}
+	list := make([]string, 0, len(words))
+	for w := range words {
+		list = append(list, w)
+	}
+	sort.Strings(list)
+	return "if " + strings.Join(list, "/")
 }
 
 // mutatorRe: method names that usually change the receiver (avl.Tree.Set,
@@ -394,6 +496,7 @@ var (
 	importRe   = regexp.MustCompile(`"([\w./-]+)"`)
 	callRe     = regexp.MustCompile(`\b(?:(\w+)\.)?(\w+)\s*\(`)
 	identRe    = regexp.MustCompile(`\b[A-Za-z_]\w*\b`)
+	ifGuardRe  = regexp.MustCompile(`\bif\s+([^{\n]+)\{[^}]*\b(?:panic\(|return\b)`)
 	assignRe   = regexp.MustCompile(`(?m)(?:^|[;{\s])([A-Za-z_]\w*)(?:\.\w+|\[[^\]\n]*\])*\s*(?:[-+*/%&|^]|<<|>>)?=[^=]|(?:^|[;{\s])([A-Za-z_]\w*)(?:\.\w+|\[[^\]\n]*\])*\s*(?:\+\+|--)`)
 	constRe    = regexp.MustCompile(`(?m)^\s*(?:const\s+)?([A-Za-z_]\w*)\s*(?:[\w.\[\]*]+\s*)?=\s*(.+?)\s*(?://.*)?$`)
 )
@@ -471,6 +574,9 @@ func scanFallback(info *Shape, name, src string) {
 			fn.Sig += " " + strings.Join(strings.Fields(results), " ")
 		}
 		for _, m := range callRe.FindAllStringSubmatch(body, -1) {
+			if m[2] == "NewBanker" && strings.Contains(body, "BankerTypeReadonly") && !strings.Contains(body, "BankerTypeRealmSend") && !strings.Contains(body, "BankerTypeRealmIssue") && !strings.Contains(body, "BankerTypeOriginSend") {
+				m[2] = "NewBankerReadonly"
+			}
 			fn.Calls[m[2]] = true
 			if m[1] != "" {
 				fn.Calls[m[1]+"."+m[2]] = true
@@ -493,6 +599,27 @@ func scanFallback(info *Shape, name, src string) {
 		}
 		for _, a := range AddrRe.FindAllString(body, -1) {
 			fn.Addrs[a] = true
+		}
+		for _, m := range callRe.FindAllStringSubmatch(body, -1) {
+			if CheckCallRe.MatchString(m[2]) {
+				fn.Checks = append(fn.Checks, m[2]+"()")
+			}
+		}
+		for _, m := range ifGuardRe.FindAllStringSubmatch(body, -1) {
+			words := map[string]bool{}
+			for _, id := range identRe.FindAllString(m[1], -1) {
+				if identityRe.MatchString(id) {
+					words[strings.ToLower(id)] = true
+				}
+			}
+			if len(words) > 0 {
+				list := make([]string, 0, len(words))
+				for w := range words {
+					list = append(list, w)
+				}
+				sort.Strings(list)
+				fn.Checks = append(fn.Checks, "if "+strings.Join(list, "/"))
+			}
 		}
 		info.Funcs[fn.Key] = fn
 	}

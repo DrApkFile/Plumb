@@ -232,7 +232,7 @@ func (c *Client) Query(ctx context.Context, qpath string, data []byte) ([]byte, 
 	if c.Height > 0 {
 		params["height"] = fmt.Sprint(c.Height)
 	}
-	body, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": "tofauti", "method": "abci_query", "params": params})
+	body, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": "plumb", "method": "abci_query", "params": params})
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.Remote, bytes.NewReader(body))
 	if err != nil {
 		return nil, err

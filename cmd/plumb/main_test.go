@@ -37,7 +37,7 @@ func TestCLI(t *testing.T) {
 		t.Fatalf("json: code %d %v", code, res.Counts)
 	}
 	code, out, _ = runCLI("-format", "markdown", v1, v2)
-	if code != 0 || !strings.HasPrefix(out, "### tofauti:") {
+	if code != 0 || !strings.HasPrefix(out, "### plumb:") {
 		t.Fatalf("markdown: %d %q", code, out[:40])
 	}
 }
@@ -60,7 +60,7 @@ func TestCLIUsageErrors(t *testing.T) {
 	if code, out, _ := runCLI("-h"); code != 0 || !strings.Contains(out, "Usage:") {
 		t.Errorf("-h: %d", code)
 	}
-	if code, out, _ := runCLI("-version"); code != 0 || !strings.HasPrefix(out, "tofauti ") {
+	if code, out, _ := runCLI("-version"); code != 0 || !strings.HasPrefix(out, "plumb ") {
 		t.Errorf("-version: %d %q", code, out)
 	}
 }
@@ -94,15 +94,35 @@ func TestPlainHTTPWarning(t *testing.T) {
 	}
 }
 
-// TestLive runs against a real node when TOFAUTI_LIVE_RPC is set, for example
+// TestLive runs against a real node when PLUMB_LIVE_RPC is set, for example
 // a local `gnoland start -lazy` (which loads the gno examples).
 func TestLive(t *testing.T) {
-	rpc := os.Getenv("TOFAUTI_LIVE_RPC")
+	rpc := os.Getenv("PLUMB_LIVE_RPC")
 	if rpc == "" {
-		t.Skip("set TOFAUTI_LIVE_RPC to a node address to run")
+		t.Skip("set PLUMB_LIVE_RPC to a node address to run")
 	}
 	code, out, errs := runCLI("-remote", rpc, "-summary", "gno.land/r/docs/minisocial/v1", "gno.land/r/docs/minisocial/v2")
 	if code != 0 || !strings.Contains(out, "New function: UpdatePost") || !strings.Contains(out, "(on chain)") {
 		t.Fatalf("live run: code %d\n%s\n%s", code, out, errs)
+	}
+}
+
+// Files that are not valid UTF-8 or Go, and empty files, must not crash it.
+func TestHostileLocalFiles(t *testing.T) {
+	dir := t.TempDir()
+	a, b := dir+"/a", dir+"/b"
+	_ = os.Mkdir(a, 0o755)
+	_ = os.Mkdir(b, 0o755)
+	_ = os.WriteFile(a+"/x.gno", []byte("package x\nfunc F(cur realm) { if caller != owner { panic(1) } ; n = 1 }\n"), 0o644)
+	_ = os.WriteFile(b+"/x.gno", []byte("package x\nfunc F(cur realm) { \xff\xfe\x00 n = 1 }\n\x1b[2Jfunc {{{{ ((((\n"), 0o644)
+	_ = os.WriteFile(b+"/empty.gno", nil, 0o644)
+	for _, f := range []string{"text", "markdown", "json"} {
+		code, out, errs := runCLI("-format", f, a, b)
+		if code != 0 {
+			t.Fatalf("%s: code %d %s", f, code, errs)
+		}
+		if strings.Contains(out, "\x1b[2J") {
+			t.Fatalf("%s: raw escape reached the output", f)
+		}
 	}
 }

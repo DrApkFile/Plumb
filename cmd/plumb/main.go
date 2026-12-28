@@ -1,8 +1,8 @@
-// Command tofauti compares two versions of a Gno package (a realm or a pure
+// Command plumb compares two versions of a Gno package (a realm or a pure
 // package) and shows what changed, with the changes a user or reviewer should
 // read first at the top.
 //
-//	tofauti [flags] OLD NEW
+//	plumb [flags] OLD NEW
 //
 // OLD and NEW are each a local directory or a package path on chain
 // (gno.land/r/ns/name/v2, r/ns/name/v2, or a gnoweb URL).
@@ -20,13 +20,13 @@ import (
 	"strings"
 	"time"
 
-	"github.com/DrApkFile/tofauti/internal/analyze"
-	"github.com/DrApkFile/tofauti/internal/report"
-	"github.com/DrApkFile/tofauti/internal/source"
+	"github.com/DrApkFile/plumb/internal/analyze"
+	"github.com/DrApkFile/plumb/internal/report"
+	"github.com/DrApkFile/plumb/internal/source"
 )
 
 const (
-	toolName      = "tofauti"
+	toolName      = "plumb"
 	defaultRemote = "https://rpc.gno.land:443"
 	exitFindings  = 3
 	exitUsage     = 2
@@ -68,7 +68,7 @@ Findings are places to read, not verdicts; a clean result does not mean safe.
 func run(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet(toolName, flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
-	remote := fs.String("remote", envOr("TOFAUTI_REMOTE", defaultRemote), "node RPC address used for on-chain packages (env TOFAUTI_REMOTE)")
+	remote := fs.String("remote", envOr("PLUMB_REMOTE", defaultRemote), "node RPC address used for on-chain packages (env PLUMB_REMOTE)")
 	domain := fs.String("domain", "gno.land", "chain domain that package paths start with")
 	format := fs.String("format", "text", "output: text, markdown or json")
 	summary := fs.Bool("summary", false, "show the findings and file list only, no line diffs")

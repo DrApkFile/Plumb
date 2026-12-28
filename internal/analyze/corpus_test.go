@@ -7,13 +7,13 @@ import (
 	"testing"
 )
 
-// TestCorpus reads every package under $TOFAUTI_CORPUS (for example a gno
+// TestCorpus reads every package under $PLUMB_CORPUS (for example a gno
 // checkout's examples/ folder) and reports files the parser cannot read and
 // self-comparisons that are not clean. Skipped when the variable is unset.
 func TestCorpus(t *testing.T) {
-	root := os.Getenv("TOFAUTI_CORPUS")
+	root := os.Getenv("PLUMB_CORPUS")
 	if root == "" {
-		t.Skip("set TOFAUTI_CORPUS to a folder of gno packages")
+		t.Skip("set PLUMB_CORPUS to a folder of gno packages")
 	}
 	pkgs, files, unparsed := 0, 0, 0
 	_ = filepath.WalkDir(root, func(p string, d os.DirEntry, err error) error {

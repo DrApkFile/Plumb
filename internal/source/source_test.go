@@ -209,3 +209,63 @@ func TestQueryErrors(t *testing.T) {
 		t.Errorf("502: %v", err)
 	}
 }
+
+// A hostile or broken node must not make the tool read without limit.
+func TestRemoteLimits(t *testing.T) {
+	ans := func(data []byte) string {
+		return `{"jsonrpc":"2.0","id":"x","result":{"response":{"ResponseBase":{"Error":null,"Data":"` + base64.StdEncoding.EncodeToString(data) + `"}}}}`
+	}
+	// too many files
+	var names []string
+	for i := 0; i <= MaxFiles; i++ {
+		names = append(names, "f"+strings.Repeat("x", i%5)+string(rune('a'+i%26))+itoaT(i)+".gno")
+	}
+	srv := fakeNode(t, nil, func(q string) string {
+		if q == "gno.land/r/x/y" {
+			return ans([]byte(strings.Join(names, "\n")))
+		}
+		return ans([]byte("package y"))
+	})
+	_, err := (&Client{Remote: srv.URL}).LoadRemote(context.Background(), "gno.land/r/x/y")
+	srv.Close()
+	if err == nil || !strings.Contains(err.Error(), "more than") {
+		t.Errorf("too many files: %v", err)
+	}
+	// one file too large
+	srv = fakeNode(t, nil, func(q string) string {
+		if q == "gno.land/r/x/y" {
+			return ans([]byte("big.gno"))
+		}
+		return ans(make([]byte, MaxFileSize+1))
+	})
+	_, err = (&Client{Remote: srv.URL}).LoadRemote(context.Background(), "gno.land/r/x/y")
+	srv.Close()
+	if err == nil || !strings.Contains(err.Error(), "larger than") {
+		t.Errorf("large file: %v", err)
+	}
+	// answer body too large
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"jsonrpc":"2.0","result":"`))
+		chunk := []byte(strings.Repeat("A", 1<<20))
+		for i := 0; i < 10; i++ {
+			_, _ = w.Write(chunk)
+		}
+	}))
+	_, err = (&Client{Remote: srv.URL}).Query(context.Background(), "vm/qfile", []byte("x"))
+	srv.Close()
+	if err == nil || !strings.Contains(err.Error(), "more than") {
+		t.Errorf("large body: %v", err)
+	}
+}
+
+func itoaT(i int) string {
+	s := ""
+	if i == 0 {
+		return "0"
+	}
+	for i > 0 {
+		s = string(rune('0'+i%10)) + s
+		i /= 10
+	}
+	return s
+}

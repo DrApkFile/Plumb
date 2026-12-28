@@ -1,3 +1,3 @@
-module github.com/DrApkFile/tofauti
+module github.com/DrApkFile/plumb
 
 go 1.22
