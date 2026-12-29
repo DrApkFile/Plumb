@@ -376,7 +376,7 @@ func Compare(old, new *Shape) []Finding {
 			Title: "New import: " + p, Detail: "The new version depends on " + p + "."}
 		was, swapped := removedByName[importName(p)]
 		switch {
-		case swapped && importStem(was) != importStem(p):
+		case swapped && importStem(was) != importStem(p) && coreNamespace(was) && !coreNamespace(p):
 			f.Severity, f.Title = High, "Import swapped for one with the same name: "+p
 			if !realm {
 				f.Severity = Medium
@@ -419,8 +419,8 @@ func Compare(old, new *Shape) []Finding {
 	// constants
 	for _, k := range sortedKeys(new.Consts) {
 		o, n := old.Consts[k], new.Consts[k]
-		if o == nil || normCode(o.Text) == normCode(n.Text) {
-			continue
+		if o == nil || n.Text == "" || o.Text == "" || normCode(o.Text) == normCode(n.Text) {
+			continue // unchanged, or a value plumb cannot read (iota)
 		}
 		sev := Low
 		if policyNameRe.MatchString(k) || chargeWhy(old, new, k) != "" || usedByPayer(new, k) || usedByPayer(old, k) {
@@ -857,7 +857,7 @@ func compareFunc(add func(Finding), realm bool, k string, o, n *Func, oldS, newS
 	idGuards := func(f *Func) []string {
 		var l []string
 		for _, g := range f.Guards {
-			if g.Identity {
+			if g.Identity && g.Strong {
 				l = append(l, g.Text)
 			}
 		}
@@ -1095,7 +1095,7 @@ func guards(add func(Finding), k string, o, n *Func, oldS, newS *Shape, approx b
 	}
 	var rest []Guard
 	for _, l := range unpaired {
-		if !l.Identity {
+		if !l.Identity || !l.Strong {
 			rest = append(rest, l)
 			continue
 		}
@@ -1117,7 +1117,12 @@ func guards(add func(Finding), k string, o, n *Func, oldS, newS *Shape, approx b
 			if strings.HasPrefix(g.Text, "call ") && g.Identity {
 				viaCall = strings.TrimPrefix(g.Text, "call ")
 			}
+			// AssertOwned -> AssertOwnedBy: the same check call, renamed.
+			if strings.HasPrefix(l.Text, "call ") && strings.HasPrefix(g.Text, "call ") && commonPrefix(l.Text, g.Text) >= len("call ")+6 {
+				sameHolder, inHelper = true, true
+			}
 		}
+		isCall := strings.HasPrefix(l.Text, "call ")
 		switch {
 		case narrowed != "":
 			add(Finding{Severity: sev, Rule: RuleAuthRemoved, Func: k, File: n.File, Line: n.Line, Approx: approx,
@@ -1135,6 +1140,10 @@ func guards(add func(Finding), k string, o, n *Func, oldS, newS *Shape, approx b
 			add(Finding{Severity: Medium, Rule: RuleAuthRemoved, Func: k, File: n.File, Line: n.Line, Approx: approx,
 				Title:  "Access check moved into a call plumb cannot read: " + k,
 				Detail: fmt.Sprintf("%s no longer has `%s` and calls %s instead, which plumb could not read. Read %s and check it refuses the same callers.", k, clip(l.Text), viaCall, viaCall)})
+		case isCall:
+			add(Finding{Severity: Medium, Rule: RuleAuthRemoved, Func: k, File: n.File, Line: n.Line, Approx: approx,
+				Title:  "Access check call replaced: " + k,
+				Detail: fmt.Sprintf("%s no longer calls %s, and no new check plumb can match takes its place. Check how it now decides who may call it.", k, strings.TrimPrefix(l.Text, "call "))})
 		default:
 			add(Finding{Severity: sev, Rule: RuleAuthRemoved, Func: k, File: n.File, Line: n.Line, Approx: approx,
 				Title:  "Access check replaced: " + k,
@@ -1142,12 +1151,7 @@ func guards(add func(Finding), k string, o, n *Func, oldS, newS *Shape, approx b
 		}
 	}
 	unpaired = rest
-	unpairedGained = 0
-	for _, g := range gainedLeft {
-		if !g.Identity {
-			unpairedGained++
-		}
-	}
+	unpairedGained = len(gainedLeft)
 	if len(unpaired) == 0 {
 		return
 	}
@@ -1231,6 +1235,14 @@ func sharesHolder(a, b Guard, oldS, newS *Shape) bool {
 	// No variable on either side (both compare with a literal or a call):
 	// the same words mean the same holder.
 	return len(held) == 0 && a.Words == b.Words
+}
+
+func commonPrefix(a, b string) int {
+	i := 0
+	for i < len(a) && i < len(b) && a[i] == b[i] {
+		i++
+	}
+	return i
 }
 
 // ownGuard reports whether g is in fn's own body (not a helper's).
@@ -1321,6 +1333,21 @@ func importName(p string) string {
 		last = parts[len(parts)-2]
 	}
 	return last
+}
+
+// coreNamespace: packages published by gno.land itself (gno.land/p/nt/..,
+// p/demo, p/gnoland, p/sys, r/gov, ..). Moving between these is a
+// migration; moving from one to anyone else's namespace is a look-alike risk.
+func coreNamespace(p string) bool {
+	parts := strings.Split(p, "/")
+	if len(parts) < 3 || parts[0] != "gno.land" {
+		return false
+	}
+	switch parts[2] {
+	case "nt", "demo", "gnoland", "sys", "gov", "moul", "onbloc":
+		return true
+	}
+	return false
 }
 
 // importStem is the path without a version suffix.

@@ -25,6 +25,10 @@ type Guard struct {
 	Identity bool     // about who is calling (caller, owner, admin, permissions, ...)
 	Idents   []string // raw identifiers in the condition (to learn which variables hold authority)
 	Ext      bool     // found in an imported package, not in this one
+	// Strong: the check reads the caller itself (cur.Previous(), a local or
+	// helper that holds it, a strongly named check call), not only a word
+	// like "permission" in its error.
+	Strong bool
 }
 
 // Func is one function or method.
@@ -323,7 +327,7 @@ func (sh *Shape) finish() {
 	for _, k := range sortedKeys(sh.Funcs) {
 		f := sh.Funcs[k]
 		for _, g := range f.Guards {
-			if !g.Identity {
+			if !g.Strong {
 				continue
 			}
 			for _, id := range g.Idents {
@@ -344,12 +348,9 @@ func (sh *Shape) finish() {
 	}
 	for _, f := range sh.Funcs {
 		for i, g := range f.Guards {
-			if g.Identity {
-				continue
-			}
 			for _, id := range g.Idents {
 				if _, c := sh.charge[id]; c && isPkg(id) {
-					f.Guards[i].Identity = true
+					f.Guards[i].Identity, f.Guards[i].Strong = true, true
 				}
 			}
 		}
@@ -761,30 +762,31 @@ var strongCheckRe = regexp.MustCompile(`(?i)^(assert(ed)?(owner|owned|admin|call
 // arguments are about the caller.
 func callGuard(name string, ce *ast.CallExpr, text func(ast.Node) string, callerLocals, callerFuncs map[string]bool) Guard {
 	g := Guard{Text: "call " + name, Words: name, Identity: strongCheckRe.MatchString(name)}
+	g.Strong = g.Identity
 	for _, a := range ce.Args {
 		ast.Inspect(a, func(x ast.Node) bool {
 			switch t := x.(type) {
 			case *ast.Ident:
 				if callerWordRe.MatchString(t.Name) || callerLocals[t.Name] {
-					g.Identity = true
+					g.Identity, g.Strong = true, true
 				}
 				g.Idents = append(g.Idents, t.Name)
 			case *ast.CallExpr:
 				if id, ok := t.Fun.(*ast.Ident); ok && callerFuncs[id.Name] {
-					g.Identity = true
+					g.Identity, g.Strong = true, true
 				}
 			}
 			return true
 		})
 		if callerExprRe.MatchString(text(a)) {
-			g.Identity = true
+			g.Identity, g.Strong = true, true
 		}
 	}
 	return g
 }
 
 // callerWordRe: names that are about the caller wherever they appear.
-var callerWordRe = regexp.MustCompile(`(?i)^(caller|sender|signer|previous|previousrealm|origincaller|currentrealm|isuser|isusercall|isorigincall|msgsender)$`)
+var callerWordRe = regexp.MustCompile(`(?i)^(caller|sender|signer|previous|previousrealm|origincaller|isuser|isusercall|isorigincall|msgsender)$`)
 
 // callerExprRe: an expression that yields the caller's identity.
 var callerExprRe = regexp.MustCompile(`\b(PreviousRealm|Previous|OriginCaller)\(\)`)
@@ -1072,6 +1074,7 @@ func guardOf(n *ast.IfStmt, text func(ast.Node) string, callerLocals, callerFunc
 	words := map[string]bool{}
 	var idents []string
 	identity := refuses
+	strong := false
 	var cond ast.Node = n.Cond
 	condText := text(n.Cond)
 	if n.Init != nil {
@@ -1111,7 +1114,7 @@ func guardOf(n *ast.IfStmt, text func(ast.Node) string, callerLocals, callerFunc
 			case *ast.Ident:
 				directs[f.Name] = true
 				if callerFuncs[f.Name] {
-					identity = true
+					identity, strong = true, true
 				}
 			case *ast.SelectorExpr:
 				directs[f.Sel.Name] = true
@@ -1130,11 +1133,15 @@ func guardOf(n *ast.IfStmt, text func(ast.Node) string, callerLocals, callerFunc
 			if !goWords[t.Name] && !qualRe.MatchString(t.Name+".") {
 				words[strings.ToLower(t.Name)] = true
 			}
-			if callerWordRe.MatchString(t.Name) || callerLocals[t.Name] || identityRe.MatchString(t.Name) && directs[t.Name] {
+			if callerWordRe.MatchString(t.Name) || callerLocals[t.Name] {
+				identity, strong = true, true
+			} else if identityRe.MatchString(t.Name) && directs[t.Name] {
 				identity = true
 			}
 		case *ast.SelectorExpr:
-			if callerWordRe.MatchString(t.Sel.Name) || identityRe.MatchString(t.Sel.Name) && directs[t.Sel.Name] {
+			if callerWordRe.MatchString(t.Sel.Name) {
+				identity, strong = true, true
+			} else if identityRe.MatchString(t.Sel.Name) && directs[t.Sel.Name] {
 				identity = true
 			}
 		case *ast.BinaryExpr:
@@ -1161,9 +1168,9 @@ func guardOf(n *ast.IfStmt, text func(ast.Node) string, callerLocals, callerFunc
 	}
 	sort.Strings(list)
 	if callerExprRe.MatchString(condText) {
-		identity = true
+		identity, strong = true, true
 	}
-	return Guard{Text: "if " + normCode(condText), Words: strings.Join(list, ","), Identity: identity, Idents: idents}, true
+	return Guard{Text: "if " + normCode(condText), Words: strings.Join(list, ","), Identity: identity, Idents: idents, Strong: strong}, true
 }
 
 // isErrorExpr: a returned value that reads as an error, not a plain value.
