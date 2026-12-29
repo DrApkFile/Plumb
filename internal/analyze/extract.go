@@ -14,7 +14,9 @@ import (
 	"path"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
+	"time"
 )
 
 // Guard is a statement that refuses some calls: an assert-style call, or an
@@ -26,6 +28,10 @@ type Guard struct {
 	Idents   []string // raw identifiers in the condition (to learn which variables hold authority)
 	Ext      bool     // found in an imported package, not in this one
 	Pkg      string   // for a call into an imported package: its path
+	// Ordered: names compared with < > <= >= in the condition (limits);
+	// Switch: a name checked on its own (if paused, if !cfg.open).
+	Ordered []string
+	Switch  string
 	// Strong: the check reads the caller itself (cur.Previous(), a local or
 	// helper that holds it, a strongly named check call), not only a word
 	// like "permission" in its error.
@@ -46,6 +52,19 @@ type Func struct {
 	// CallerCalls: calls into imported packages that are given the caller
 	// (acl.Gate(caller)); when the package is not read, such a call may be the check.
 	CallerCalls []string
+	// Pred: for a function that returns one bool, its returned condition(s)
+	// (isOwner -> "a == owner"), so a check that calls it changes when it does.
+	Pred string
+	// Times: Unix times written in the body as time.Date(...) or as large
+	// numbers; CmpLits: string and number literals compared anywhere.
+	Times   []int64
+	CmpLits []string
+	// PayParams: parameters of this function used as the amount it pays.
+	PayParams   []string
+	Params      []string
+	RetBool     bool // returns exactly one bool
+	PtrTaken    []string
+	preds       []string
 	Calls       map[string]bool   // called names: "SendCoins" and "banker.SendCoins" (and coin method values)
 	Bare        map[string]bool   // plain calls f(...) to a name that is not an import
 	Recv1       map[string]bool   // method calls x.M(...) where x is a local name or a call, not an import
@@ -126,6 +145,9 @@ type Shape struct {
 	// value in a check (amount > maxPerDay), checked on their own as a
 	// switch (if paused), or used in a function that moves funds.
 	settings map[string]string
+	// Types: named types declared in the package and what they are built on
+	// (type ID uint64), so the simulator can pass values of them.
+	Types map[string]string
 
 	// Ext holds imported packages that were read too (path -> shape), so
 	// checks and payments can be followed into them. Nil when not loaded.
@@ -278,6 +300,12 @@ func Extract(pkgPath string, files map[string]string, gnoVersion string) *Shape 
 				for _, s := range gd.Specs {
 					ts := s.(*ast.TypeSpec)
 					exportedTypes[ts.Name.Name] = ts.Name.IsExported()
+					if id, ok := ts.Type.(*ast.Ident); ok {
+						if sh.Types == nil {
+							sh.Types = map[string]string{}
+						}
+						sh.Types[ts.Name.Name] = id.Name
+					}
 					switch ts.Type.(type) {
 					case *ast.FuncType, *ast.InterfaceType:
 						callbackTypes[ts.Name.Name] = true
@@ -542,6 +570,18 @@ func (sh *Shape) learnSettings() {
 	for _, k := range sortedKeys(sh.Funcs) {
 		f := sh.Funcs[k]
 		for _, g := range f.Guards {
+			if g.Switch != "" && isPkg(g.Switch) {
+				if _, had := sh.settings[g.Switch]; !had {
+					sh.settings[g.Switch] = "a switch checked in " + f.Key
+				}
+			}
+			for _, n := range g.Ordered {
+				if isPkg(n) && !goWords[n] {
+					if _, had := sh.settings[n]; !had {
+						sh.settings[n] = "a limit compared in " + f.Key
+					}
+				}
+			}
 			if m := switchCondRe.FindStringSubmatch(g.Text); m != nil && isPkg(m[1]) {
 				if _, had := sh.settings[m[1]]; !had {
 					sh.settings[m[1]] = "a switch checked in " + f.Key
@@ -667,6 +707,12 @@ func extractFile(sh *Shape, fset *token.FileSet, f *ast.File, name, src string, 
 				}
 			}
 			fn.Sig = sigText(d.Type, text)
+			fn.Params = paramNames(d)
+			if rs := d.Type.Results; rs != nil && len(rs.List) == 1 && len(rs.List[0].Names) <= 1 {
+				if id, ok := rs.List[0].Type.(*ast.Ident); ok && id.Name == "bool" {
+					fn.RetBool = true
+				}
+			}
 			if ps := d.Type.Params; ps != nil && len(ps.List) > 0 {
 				if id, isId := ps.List[0].Type.(*ast.Ident); isId && id.Name == "realm" {
 					fn.Crossing = true
@@ -707,6 +753,15 @@ func extractFile(sh *Shape, fset *token.FileSet, f *ast.File, name, src string, 
 					cp = sh.callerParams[fn.Name]
 				}
 				readBody(fn, d.Body, imports, text, isRenderName(fn.Name), addLit, sh.callerFuncs, cp)
+				// Parameters by position ($1, $2), so a renamed parameter or a
+				// caller passed differently reads the same.
+				pred := strings.Join(fn.preds, " || ")
+				for i, p := range fn.Params {
+					if p != "_" && identRe.MatchString(p) {
+						pred = regexp.MustCompile(`\b`+regexp.QuoteMeta(p)+`\b`).ReplaceAllString(pred, "$$"+strconv.Itoa(i+1))
+					}
+				}
+				fn.Pred = pred
 			}
 			sh.Funcs[fn.Key] = fn
 		}
@@ -812,7 +867,29 @@ func readBody(fn *Func, body *ast.BlockStmt, imports map[string]string, text fun
 					fn.RecvWrites = append(fn.RecvWrites, text(n.X))
 				}
 			}
+		case *ast.UnaryExpr:
+			// &owner: the variable can be written through the pointer, here
+			// or by whoever is given it.
+			if n.Op == token.AND {
+				if r := rootIdent(n.X); r != "" {
+					if _, lit := n.X.(*ast.CompositeLit); !lit {
+						fn.Assigns[r] = true
+						fn.PtrTaken = append(fn.PtrTaken, r)
+					}
+				}
+			}
+		case *ast.BinaryExpr:
+			if n.Op == token.EQL || n.Op == token.NEQ || n.Op == token.LSS || n.Op == token.GTR || n.Op == token.LEQ || n.Op == token.GEQ {
+				for _, side := range []ast.Expr{n.X, n.Y} {
+					if bl, ok := side.(*ast.BasicLit); ok && (bl.Kind == token.STRING || bl.Kind == token.INT) && len(fn.CmpLits) < 32 {
+						fn.CmpLits = append(fn.CmpLits, bl.Value)
+					}
+				}
+			}
 		case *ast.ReturnStmt:
+			if fn.RetBool && len(n.Results) == 1 {
+				fn.preds = append(fn.preds, normCode(text(n.Results[0])))
+			}
 			// return box.setOwner: a method handed out as a value.
 			for _, r := range n.Results {
 				if se, ok := r.(*ast.SelectorExpr); ok {
@@ -867,6 +944,32 @@ func readBody(fn *Func, body *ast.BlockStmt, imports map[string]string, text fun
 					name = "NewBankerReadonly"
 				}
 				fn.Calls[name] = true
+				if x, ok := fun.X.(*ast.Ident); ok && x.Name == "time" && name == "Date" && len(n.Args) >= 3 {
+					if t, ok := dateOf(n.Args); ok {
+						fn.Times = append(fn.Times, t)
+					}
+				}
+				payArg := -1
+				switch {
+				case name == "SendCoins" && len(n.Args) >= 3:
+					payArg = 2
+				case (name == "Transfer" || name == "Mint") && len(n.Args) >= 2:
+					payArg = len(n.Args) - 1
+				case name == "TransferFrom" && len(n.Args) >= 3:
+					payArg = len(n.Args) - 1
+				}
+				if payArg >= 0 {
+					ast.Inspect(n.Args[payArg], func(x ast.Node) bool {
+						if id, ok := x.(*ast.Ident); ok {
+							for _, p := range fn.Params {
+								if p == id.Name && p != "_" {
+									fn.PayParams = append(fn.PayParams, p)
+								}
+							}
+						}
+						return true
+					})
+				}
 				switch {
 				case name == "SendCoins" && len(n.Args) >= 2:
 					fn.PayTo[rootIdent(n.Args[1])] = true
@@ -1632,6 +1735,48 @@ func guardOf(n *ast.IfStmt, text func(ast.Node) string, callerLocals, callerFunc
 	if callerExprRe.MatchString(condText) {
 		identity, strong = true, true
 	}
+	var ordered []string
+	sw := ""
+	ast.Inspect(n.Cond, func(x ast.Node) bool {
+		if _, ok := x.(*ast.FuncLit); ok {
+			return false
+		}
+		if be, ok := x.(*ast.BinaryExpr); ok && (be.Op == token.LSS || be.Op == token.GTR || be.Op == token.LEQ || be.Op == token.GEQ) {
+			for _, side := range []ast.Expr{be.X, be.Y} {
+				ast.Inspect(side, func(y ast.Node) bool {
+					switch t := y.(type) {
+					case *ast.CallExpr:
+						// f(x): the argument, not the function name; len(x)
+						// is a count of x, not x as a limit.
+						if id, ok := t.Fun.(*ast.Ident); ok && (id.Name == "len" || id.Name == "cap") {
+							return false
+						}
+						for _, a := range t.Args {
+							if r := rootIdent(a); r != "" {
+								ordered = append(ordered, r)
+							}
+						}
+						return false
+					case *ast.SelectorExpr, *ast.IndexExpr, *ast.Ident:
+						if r := rootIdent(t.(ast.Expr)); r != "" {
+							ordered = append(ordered, r)
+						}
+						return false
+					}
+					return true
+				})
+			}
+		}
+		return true
+	})
+	c := n.Cond
+	if u, ok := c.(*ast.UnaryExpr); ok && u.Op == token.NOT {
+		c = u.X
+	}
+	switch c.(type) {
+	case *ast.Ident, *ast.SelectorExpr:
+		sw = rootIdent(c)
+	}
 	norm := normCaller(normCode(condText), callerLocals)
 	if norm != normCode(condText) {
 		// The caller written inline reads as "caller", like a local holding it.
@@ -1647,7 +1792,7 @@ func guardOf(n *ast.IfStmt, text func(ast.Node) string, callerLocals, callerFunc
 		sort.Strings(keep)
 		list = dedupe(keep)
 	}
-	return Guard{Text: "if " + norm, Words: strings.Join(list, ","), Identity: identity, Idents: idents, Strong: strong}, true
+	return Guard{Text: "if " + norm, Words: strings.Join(list, ","), Identity: identity, Idents: idents, Strong: strong, Ordered: ordered, Switch: sw}, true
 }
 
 func dedupe(l []string) []string {
@@ -2112,6 +2257,37 @@ func (sh *Shape) WatchList() []string {
 		out = out[:MaxWatch]
 	}
 	return out
+}
+
+// dateOf reads time.Date(year, month, day, ...) with number arguments (a
+// month may be time.January..December) as a Unix time, in UTC.
+func dateOf(args []ast.Expr) (int64, bool) {
+	vals := make([]int, 6)
+	months := map[string]int{"January": 1, "February": 2, "March": 3, "April": 4, "May": 5, "June": 6, "July": 7, "August": 8, "September": 9, "October": 10, "November": 11, "December": 12}
+	for i := 0; i < 6 && i < len(args); i++ {
+		switch a := args[i].(type) {
+		case *ast.BasicLit:
+			v, err := strconv.Atoi(strings.ReplaceAll(a.Value, "_", ""))
+			if err != nil {
+				return 0, false
+			}
+			vals[i] = v
+		case *ast.SelectorExpr:
+			m, ok := months[a.Sel.Name]
+			if !ok {
+				return 0, false
+			}
+			vals[i] = m
+		default:
+			if i < 3 {
+				return 0, false
+			}
+		}
+	}
+	if vals[0] < 1970 || vals[0] > 2200 || vals[1] < 1 || vals[1] > 12 {
+		return 0, false
+	}
+	return time.Date(vals[0], time.Month(vals[1]), vals[2], vals[3], vals[4], vals[5], 0, time.UTC).Unix(), true
 }
 
 // isStdlibPath: a gno standard library import ("chain/banker"), not a package

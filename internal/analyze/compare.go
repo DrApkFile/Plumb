@@ -113,6 +113,110 @@ func writesCharge(sh *Shape, fn *Func) string {
 	return ""
 }
 
+// newWrites: an existing function now writes a variable that decides who is
+// in charge, or a limit, fee or switch (by use or by name), that it did not
+// write before, including through a pointer (p := &owner; *p = x).
+func newWrites(add func(Finding), k string, o, n *Func, oldS, sh *Shape, entry, approx bool) {
+	if o == nil {
+		return
+	}
+	// Writes by the function or by helpers of this package it calls.
+	deep := func(sh *Shape, f *Func) (map[string]bool, map[string]bool) {
+		w, ptr := map[string]bool{}, map[string]bool{}
+		walk(sh, f, func(g *Func, _ int, in *Shape) {
+			if in != sh {
+				return
+			}
+			for a := range g.Assigns {
+				w[a] = true
+			}
+			for _, p := range g.PtrTaken {
+				ptr[p] = true
+			}
+		})
+		return w, ptr
+	}
+	oldW, _ := deep(oldS, o)
+	newW, newPtr := deep(sh, n)
+	for _, v := range sortedKeys(newW) {
+		if oldW[v] || o.Assigns[v] {
+			continue
+		}
+		if _, pkg := sh.Vars[v]; !pkg {
+			continue
+		}
+		charge, setting := sh.Charge(v), sh.Setting(v)
+		named := policyNameRe.MatchString(v) || pauseRe.MatchString(v)
+		if charge == "" && setting == "" && !named {
+			continue
+		}
+		// An assignment to who is in charge is already PL16 (chargeChanges);
+		// here only writes it does not see (through a pointer).
+		if charge != "" {
+			direct := false
+			for t := range n.SetVals {
+				if t == v || strings.HasPrefix(t, v+".") || strings.HasPrefix(t, v+"[") {
+					direct = true
+				}
+			}
+			if direct {
+				continue
+			}
+		}
+		open := len(guardsDeep(sh, n)) == 0
+		sev := Medium
+		if (entry || n.Crossing) && (open || charge != "") {
+			sev = High
+		}
+		why := setting
+		rule := RuleConstChanged
+		switch {
+		case charge != "":
+			why, rule = "it decides who is in charge ("+chargeText(sh, v)+")", RuleCharge
+		case why == "":
+			why = "its name reads as a limit, fee or switch"
+		}
+		how := ""
+		if newPtr[v] {
+			how = " (through a pointer to it)"
+		}
+		if !n.Assigns[v] {
+			how += " in a helper it calls"
+		}
+		detail := fmt.Sprintf("%s now changes %s%s, which it did not before; %s.", k, v, how, why)
+		if open && (entry || n.Crossing) {
+			detail += " It has no check on who may call it."
+		}
+		add(Finding{Severity: sev, Rule: rule, Func: k, File: n.File, Line: n.Line, Approx: approx,
+			Title: "Now changes " + v + ": " + k, Detail: detail})
+	}
+}
+
+// paysFromParam: an entry point now pays an amount its caller chooses (a
+// parameter), where before the amount came from the realm.
+func paysFromParam(add func(Finding), k string, o, n *Func, sh *Shape, entry, approx bool) {
+	if o == nil || !(entry || n.Crossing) || len(n.PayParams) == 0 {
+		return
+	}
+	had := map[string]bool{}
+	for _, p := range o.PayParams {
+		had[p] = true
+	}
+	for _, p := range n.PayParams {
+		if had[p] {
+			continue
+		}
+		sev := Medium
+		if len(guardsDeep(sh, n)) == 0 {
+			sev = High
+		}
+		add(Finding{Severity: sev, Rule: RuleMaths, Func: k, File: n.File, Line: n.Line, Approx: approx,
+			Title:  "Pays an amount the caller chooses: " + k,
+			Detail: fmt.Sprintf("%s now pays an amount taken from its parameter %s. Check what limits it.", k, p)})
+		return
+	}
+}
+
 // writesSetting: a limit, fee or switch (learned from use) that fn sets.
 func writesSetting(sh *Shape, fn *Func) string {
 	for _, v := range sortedKeys(fn.Assigns) {
@@ -144,8 +248,8 @@ func anyCall(fn *Func, names []string) string {
 // maxWalkDepth and maxWalkVisits bound the walk: calls up to seven levels
 // down, across imported packages too, and at most 3,000 functions.
 const (
-	maxWalkDepth  = 6
-	maxWalkVisits = 3000
+	maxWalkDepth  = 8
+	maxWalkVisits = 4000
 )
 
 func walk(sh *Shape, fn *Func, visit func(f *Func, depth int, in *Shape)) {
@@ -242,9 +346,51 @@ func guardsDeep(sh *Shape, fn *Func) []Guard {
 		}
 	}
 	var out []Guard
+	// Functions in imported packages that this package gives the caller to
+	// (gate.Check(caller, owner)): their comparisons are checks on the caller
+	// whatever their parameters are called.
+	givenCaller := map[string]bool{}
+	if sh != nil {
+		for _, f := range sh.Funcs {
+			for _, c := range f.CallerCalls {
+				givenCaller[c] = true
+			}
+		}
+	}
+	// ...and every function those reach, inside the imported packages.
+	given := map[*Func]bool{}
+	if len(givenCaller) > 0 {
+		var find func(s *Shape, path string, depth int) *Shape
+		find = func(s *Shape, path string, depth int) *Shape {
+			if s == nil || depth > 8 {
+				return nil
+			}
+			if e := s.Ext[path]; e != nil {
+				return e
+			}
+			for _, e := range s.Ext {
+				if r := find(e, path, depth+1); r != nil {
+					return r
+				}
+			}
+			return nil
+		}
+		for c := range givenCaller {
+			i := strings.LastIndexByte(c, '.')
+			e := find(sh, c[:i], 0)
+			if e == nil || e.Funcs[c[i+1:]] == nil {
+				continue
+			}
+			walk(e, e.Funcs[c[i+1:]], func(g *Func, _ int, _ *Shape) { given[g] = true })
+		}
+	}
 	walk(sh, fn, func(f *Func, _ int, in *Shape) {
 		for _, g := range f.Guards {
 			g.Ext = in != sh
+			if g.Ext && in != nil && (givenCaller[in.Path+"."+f.Name] || given[f]) && !g.Strong {
+				g.Identity, g.Strong = true, true
+			}
+			g.Text = expandPreds(g.Text, in, 5)
 			out = append(out, g)
 		}
 	})
@@ -255,6 +401,47 @@ func guardsDeep(sh *Shape, fn *Func) []Guard {
 		sh.memoGuards[fn] = out
 	}
 	return out
+}
+
+var predCallRe = regexp.MustCompile(`\b(?:([A-Za-z_]\w*)\.)?([A-Za-z_]\w*)\(`)
+
+// expandPreds writes the returned condition of each true/false helper a
+// check calls next to the call (isOwner(caller) -> isOwner(caller){a ==
+// owner}), so a check whose helper changed reads differently. depth bounds
+// helpers that call helpers.
+func expandPreds(text string, in *Shape, depth int) string {
+	if in == nil || depth <= 0 || len(text) > 4000 {
+		return text
+	}
+	seen := map[string]bool{}
+	var add []string
+	for _, m := range predCallRe.FindAllStringSubmatch(text, -1) {
+		var f *Func
+		key := m[2]
+		switch {
+		case m[1] == "":
+			f = in.Funcs[m[2]]
+		case in.Ext != nil && in.Aliases[m[1]] != "":
+			if e := in.Ext[in.Aliases[m[1]]]; e != nil {
+				f = e.Funcs[m[2]]
+				key = m[1] + "." + m[2]
+				if f != nil && f.Pred != "" && !seen[key] {
+					seen[key] = true
+					add = append(add, key+"{"+expandPreds(f.Pred, e, depth-1)+"}")
+				}
+				continue
+			}
+		}
+		if f == nil || f.Pred == "" || seen[key] {
+			continue
+		}
+		seen[key] = true
+		add = append(add, key+"{"+expandPreds(f.Pred, in, depth-1)+"}")
+	}
+	if len(add) == 0 {
+		return text
+	}
+	return text + " where " + strings.Join(add, "; ")
 }
 
 // reaches reports the first coin or token call reachable from fn, and the
@@ -1088,6 +1275,8 @@ func compareFunc(add func(Finding), realm bool, k string, o, n *Func, oldS, newS
 	}
 	chargeChanges(add, k, o, n, newS, entry)
 	roleWrites(add, k, o, n, newS, entry)
+	newWrites(add, k, o, n, oldS, newS, entry, approx)
+	paysFromParam(add, k, o, n, newS, entry, approx)
 	usesOrigin := func(sh *Shape, f *Func) (yes bool) {
 		if v, ok := sh.memoOrigin[f]; ok {
 			return v
@@ -1350,12 +1539,24 @@ func guards(add func(Finding), k string, o, n *Func, oldS, newS *Shape, approx b
 	var changed [][2]Guard
 	used := map[int]bool{}
 	var unpaired []Guard
+	identRe := regexp.MustCompile(`\b[A-Za-z_]\w*\b`)
+	skeleton := func(g Guard) string { return identRe.ReplaceAllString(key(g), "_") }
 	for _, l := range lost {
 		found := -1
 		for i, g := range gained {
 			if !used[i] && l.Words != "" && g.Words == l.Words {
 				found = i
 				break
+			}
+		}
+		// The same check with one name swapped (unlockAt -> startedAt), in
+		// code that moves funds or a check on the time: a changed check.
+		if found < 0 && strings.HasPrefix(l.Text, "if ") && (moves || clockRe.MatchString(l.Text)) {
+			for i, g := range gained {
+				if !used[i] && skeleton(g) == skeleton(l) && onePkgNameSwapped(key(l), key(g), oldS, newS) {
+					found = i
+					break
+				}
 			}
 		}
 		if found >= 0 {
@@ -1374,7 +1575,7 @@ func guards(add func(Finding), k string, o, n *Func, oldS, newS *Shape, approx b
 		}
 		add(Finding{Severity: s, Rule: RuleAuthRemoved, Func: k, File: n.File, Line: n.Line, Approx: approx,
 			Title:  title + k,
-			Detail: fmt.Sprintf("`%s` became `%s`. Check the new condition refuses the calls it should (an inverted comparison lets the wrong callers in).", clip(c[0].Text), clip(c[1].Text))})
+			Detail: fmt.Sprintf("`%s` became `%s`. Check the new condition refuses the calls it should (an inverted comparison lets the wrong callers in).%s", clip(c[0].Text), clip(c[1].Text), clockNote(c[1].Text))})
 	}
 	// A check on the caller that lost its pairing: what replaced it?
 	var gainedLeft []Guard
@@ -1391,7 +1592,7 @@ func guards(add func(Finding), k string, o, n *Func, oldS, newS *Shape, approx b
 		}
 		lcond := strings.TrimPrefix(key(l), "if ")
 		narrowed, sameHolder, viaCall, inHelper := "", false, "", false
-		unread, crossPkg := false, false
+		unread, crossPkg, extChanged := false, false, ""
 		for _, g := range gainedLeft {
 			gk := key(g)
 			if strings.HasPrefix(gk, "if ") && strings.Contains(gk, lcond) && strings.Contains(gk, "&&") {
@@ -1407,6 +1608,11 @@ func guards(add func(Finding), k string, o, n *Func, oldS, newS *Shape, approx b
 			// Only a new check that itself reads the caller can stand in for
 			// one that did: `if owner == ""` mentions the holder but lets
 			// anyone through.
+			// Both inside an imported package: the realm did not move the
+			// check, the package changed it.
+			if l.Ext && g.Ext && g.Identity {
+				extChanged = g.Text
+			}
 			if g.Identity && g.Strong && (g.Ext || sharesHolder(l, g, oldS, newS)) {
 				if g.Ext || g.Pkg != "" {
 					crossPkg = true
@@ -1439,6 +1645,10 @@ func guards(add func(Finding), k string, o, n *Func, oldS, newS *Shape, approx b
 			add(Finding{Severity: sev, Rule: RuleAuthRemoved, Func: k, File: n.File, Line: n.Line, Approx: approx,
 				Title:  "Access check narrowed: " + k,
 				Detail: fmt.Sprintf("`%s` became `%s`: the added condition means the check refuses callers only some of the time. Check when it no longer applies.%s", clip(l.Text), clip(narrowed), clockNote(narrowed))})
+		case extChanged != "" && narrowed == "":
+			add(Finding{Severity: sev, Rule: RuleAuthRemoved, Func: k, File: n.File, Line: n.Line, Approx: approx,
+				Title:  "Access check changed in an imported package: " + k,
+				Detail: fmt.Sprintf("A check %s relies on, inside an imported package, was `%s` and is now `%s`. Check it refuses the same callers.", k, clip(l.Text), clip(extChanged))})
 		case unread && !sameHolder:
 			add(Finding{Severity: Medium, Rule: RuleAuthRemoved, Func: k, File: n.File, Line: n.Line, Approx: approx,
 				Title:  "Access check moved into a call plumb cannot read: " + k,
@@ -1567,6 +1777,35 @@ func sharesHolder(a, b Guard, oldS, newS *Shape) bool {
 	// No variable on either side (both compare with a literal or a call):
 	// the same words mean the same holder.
 	return len(held) == 0 && a.Words == b.Words
+}
+
+// onePkgNameSwapped: two checks of the same shape where exactly one name
+// differs, and both names are package-level values (unlockAt -> startedAt):
+// the check now compares against another setting.
+func onePkgNameSwapped(a, b string, oldS, newS *Shape) bool {
+	re := regexp.MustCompile(`\b[A-Za-z_]\w*\b`)
+	x, y := re.FindAllString(a, -1), re.FindAllString(b, -1)
+	if len(x) != len(y) {
+		return false
+	}
+	diff := -1
+	for i := range x {
+		if x[i] != y[i] {
+			if diff >= 0 {
+				return false
+			}
+			diff = i
+		}
+	}
+	if diff < 0 {
+		return false
+	}
+	pkg := func(sh *Shape, n string) bool {
+		_, v := sh.Vars[n]
+		_, c := sh.Consts[n]
+		return v || c
+	}
+	return pkg(oldS, x[diff]) && pkg(newS, y[diff])
 }
 
 // guardCallName: the function a check call names ("call x.AssertOwnedBy(...)"

@@ -425,8 +425,8 @@ func (c *Client) Load(ctx context.Context, arg, domain string) (*Package, error)
 // MaxDeps caps how many imported packages are read for one package, imports
 // of imports included; MaxDepDepth caps how many levels down.
 const (
-	MaxDeps     = 80
-	MaxDepDepth = 3
+	MaxDeps     = 120
+	MaxDepDepth = 6
 )
 
 // importPathRe: what a package path may look like before plumb reads it from
@@ -490,6 +490,21 @@ func (d *Deps) Load(ctx context.Context, pkgPath string, trees []string) (*Packa
 	p, err := d.load(ctx, pkgPath, trees)
 	d.cache[key], d.errs[key] = p, err
 	return p, err
+}
+
+// FromNode lists the imported packages that were read from the node (not
+// from a local tree), by path.
+func (d *Deps) FromNode() []*Package {
+	var out []*Package
+	seen := map[string]bool{}
+	for _, p := range d.cache {
+		if p != nil && p.Remote && !seen[p.Path] {
+			seen[p.Path] = true
+			out = append(out, p)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Path < out[j].Path })
+	return out
 }
 
 func (d *Deps) load(ctx context.Context, pkgPath string, trees []string) (*Package, error) {

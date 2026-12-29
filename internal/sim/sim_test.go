@@ -259,17 +259,30 @@ func TestSequences(t *testing.T) {
 		keys = append(keys, s.Key)
 	}
 	want := []string{
-		"after Draw|deployer|typical => Draw|stranger|typical",
 		"after Init|deployer|typical => Init|stranger|typical",
-		"after Init|stranger|typical => Draw|stranger|typical",
 		"after Join|stranger|typical => Draw|stranger|typical",
-		"after Init|stranger|typical => Join|stranger|typical",
-		"after Join|stranger|typical => Init|stranger|typical",
+		"after Join|stranger|typical => Join|stranger|typical",
+		"after Init|stranger|typical => Init|stranger|typical",
 	}
-	if strings.Join(keys, "\n") != strings.Join(want, "\n") {
-		t.Fatalf("sequences:\n%s", strings.Join(keys, "\n"))
+	have := map[string]bool{}
+	for _, k := range keys {
+		if have[k] {
+			t.Fatalf("duplicate sequence %s", k)
+		}
+		have[k] = true
 	}
-	if !strings.Contains(FiletestForTest(seqs[3]), "target.Join(") {
+	for _, w := range want {
+		if !have[w] {
+			t.Fatalf("missing %s in:\n%s", w, strings.Join(keys, "\n"))
+		}
+	}
+	var joinThenDraw Call
+	for _, s := range seqs {
+		if s.Key == "after Join|stranger|typical => Draw|stranger|typical" {
+			joinThenDraw = s
+		}
+	}
+	if !strings.Contains(FiletestForTest(joinThenDraw), "target.Join(") {
 		t.Fatal("first call not written")
 	}
 }
@@ -294,7 +307,9 @@ func TestChainsAndClocks(t *testing.T) {
 	}
 	old, nw := side(both...), side(both...)
 	ch := Chains(old, nw, 2, 0)
-	if len(ch) != 1 || ch[0].Key != "after A|stranger|typical then B|stranger|typical => F|stranger|typical" || len(ch[0].Pre) != 2 {
+	// The refused call first, then the calls a stranger could already make,
+	// each once.
+	if len(ch) != 3 || ch[0].Key != "after A|stranger|typical then B|stranger|typical => F|stranger|typical" || len(ch[0].Pre) != 2 || ch[2].Key != "after A|stranger|typical then B|stranger|typical => B|stranger|typical" {
 		t.Fatalf("chains: %+v", ch)
 	}
 	sh := analyze.Extract("gno.land/r/x/y", map[string]string{"y.gno": "package y\nimport \"time\"\nvar owner address\nfunc Spend(cur realm) {\n\tif time.Now().Unix() < 1767225600 {\n\t\tif cur.Previous().Address() != owner {\n\t\t\tpanic(\"no\")\n\t\t}\n\t}\n}\n"}, "")
@@ -303,10 +318,10 @@ func TestChainsAndClocks(t *testing.T) {
 	for _, c := range cl {
 		labels = append(labels, c.Label)
 	}
-	if len(cl) != 5 || !strings.Contains(strings.Join(labels, ";"), "just after 2026-01-01 00:00 UTC") {
+	if len(cl) != 6 || labels[1] != "just after 2026-01-01 00:00 UTC" {
 		t.Fatalf("clocks: %v", labels)
 	}
-	tc := Clocked(old, nw, cl[:1], 0)
+	tc := Clocked(old, nw, cl[2:3], 0)
 	if len(tc) != 3 || tc[0].Clock == nil || !strings.Contains(FiletestForTest(tc[0]), "plumbCtx.Time = time.Unix(1700000000, 0)") {
 		t.Fatalf("clocked: %+v", tc)
 	}

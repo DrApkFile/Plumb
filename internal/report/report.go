@@ -181,6 +181,7 @@ func Build(oldP, newP *source.Package, opt Options) *Result {
 	r.Findings = append(r.Findings, stateFindings(r, oldS, newS)...)
 	r.Findings = append(r.Findings, crossCheck(opt, oldP, &r.Old)...)
 	r.Findings = append(r.Findings, crossCheck(opt, newP, &r.New)...)
+	r.Findings = append(r.Findings, crossCheckDeps(opt)...)
 
 	// A new version published by a different address than the old one.
 	if r.Old.Creator != "" && r.New.Creator != "" && r.Old.Creator != r.New.Creator {
@@ -906,4 +907,55 @@ func checkedLine(r *Result) string {
 		}
 	}
 	return "Also read from: " + strings.Join(nodes, ", ") + " (" + agree + ")"
+}
+
+// crossCheckDeps compares the imported packages read from the main node, and
+// the nodes' latest heights, with each other node: the rules and the
+// simulation rely on both.
+func crossCheckDeps(opt Options) []analyze.Finding {
+	if len(opt.Check) == 0 {
+		return nil
+	}
+	ctx := opt.DepsCtx
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	var out []analyze.Finding
+	var deps []*source.Package
+	if opt.Deps != nil {
+		deps = opt.Deps.FromNode()
+	}
+	var mainH int64
+	if opt.State != nil {
+		mainH, _, _ = opt.State.Status(ctx)
+	}
+	for _, c := range opt.Check {
+		var bad []string
+		for _, p := range deps {
+			other, err := c.LoadRemote(ctx, p.Path)
+			if err != nil {
+				bad = append(bad, p.Path+" (could not read)")
+				continue
+			}
+			for _, n := range sortedFileNames(p.Files, other.Files) {
+				if p.Files[n] != other.Files[n] {
+					bad = append(bad, p.Path)
+					break
+				}
+			}
+		}
+		if len(bad) > 0 {
+			out = append(out, analyze.Finding{Severity: analyze.High, Level: "high", Rule: "PL22",
+				Title:  "Nodes disagree about imported packages",
+				Detail: fmt.Sprintf("%s and %s returned different code for packages this review relies on: %s. At least one node is not telling the truth.", opt.Node, c.Remote, strings.Join(clipNames(bad, 5), ", "))})
+		}
+		if mainH > 0 {
+			if h, _, err := c.Status(ctx); err == nil && (h-mainH > 100 || mainH-h > 100) {
+				out = append(out, analyze.Finding{Severity: analyze.Low, Level: "low", Rule: "PL22",
+					Title:  "Nodes are far apart",
+					Detail: fmt.Sprintf("%s is at height %d and %s at %d. Values read from them can differ for that reason alone.", opt.Node, mainH, c.Remote, h)})
+			}
+		}
+	}
+	return out
 }

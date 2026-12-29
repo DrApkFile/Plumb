@@ -92,7 +92,7 @@ func run(args []string, stdout, stderr io.Writer) (code int) {
 	simCalls := fs.Int("sim-calls", 300, "most generated calls per version for -simulate")
 	simKeep := fs.String("sim-keep", "", "keep the simulation's work folder at this path (for reading the generated tests)")
 	checkRemote := fs.String("check-remote", "", "comma-separated other nodes (up to 3) to read the same on-chain code and values from; a difference is reported")
-	simDepth := fs.Int("sim-depth", 3, "most calls in a row for -simulate, counting the one under test (1 to 4)")
+	simDepth := fs.Int("sim-depth", 4, "most calls in a row for -simulate, counting the one under test (1 to 4)")
 	depsMode := fs.String("deps", "auto", "read imported packages to follow checks and payments into them: auto (a local package tree, or the node when a version is on chain), node, off, or a folder laid out like gno's examples/")
 
 	// Allow flags before, between and after the two positional arguments;
@@ -198,6 +198,9 @@ func run(args []string, stdout, stderr io.Writer) (code int) {
 			if !strings.HasPrefix(n, "https://") && !strings.HasPrefix(n, "http://") {
 				fmt.Fprintf(stderr, "%s: -check-remote: %q is not an http(s) address\n", toolName, n)
 				return exitUsage
+			}
+			if strings.TrimRight(n, "/") == strings.TrimRight(*remote, "/") {
+				fmt.Fprintf(stderr, "%s: warning: -check-remote %s is the same node as -remote; it confirms nothing.\n", toolName, n)
 			}
 			if strings.HasPrefix(n, "http://") && !isLoopback(n) {
 				fmt.Fprintf(stderr, "%s: warning: %s is plain http, so its answer could be changed on the way. Prefer https.\n", toolName, n)

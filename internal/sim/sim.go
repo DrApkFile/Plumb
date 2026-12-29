@@ -20,6 +20,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"go/ast"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -53,9 +54,10 @@ type Config struct {
 
 // Clock is a time and block height a call is made at.
 type Clock struct {
-	Label  string
-	Unix   int64
-	Height int64
+	Label   string
+	Unix    int64
+	Height  int64
+	ChainID string // "" keeps gno test's own ("dev")
 }
 
 // Version is one side to run.
@@ -114,6 +116,49 @@ type Call struct {
 	Pre []Call
 	// Clock: the time and height set before the calls (nil: gno test's own).
 	Clock *Clock
+	// Imports: packages the arguments need (alias -> path), such as the
+	// package that declares a named parameter type.
+	Imports map[string]string
+}
+
+// ptype is a parameter type the planner can pass: a basic type, possibly
+// wrapped in a named type declared in the realm or an imported package.
+type ptype struct {
+	base, wrap, alias, path string
+}
+
+var reservedAliases = map[string]bool{"target": true, "chain": true, "banker": true, "testing": true, "time": true}
+
+// resolveType maps a parameter type to one the planner can make a value of:
+// a basic type, or a named type built on one (type ID uint64) declared in
+// the realm or in an imported package plumb read.
+func resolveType(sh *analyze.Shape, p string) (ptype, bool) {
+	t := normType(p)
+	if _, ok := argValues[t]; ok {
+		return ptype{base: t}, true
+	}
+	if i := strings.IndexByte(t, '.'); i > 0 {
+		alias, name := t[:i], t[i+1:]
+		path := sh.Aliases[alias]
+		if path == "" || sh.Ext == nil || sh.Ext[path] == nil || !identRe.MatchString(name) || !ast.IsExported(name) {
+			return ptype{}, false
+		}
+		b := sh.Ext[path].Types[name]
+		if _, ok := argValues[b]; !ok {
+			return ptype{}, false
+		}
+		use := alias
+		if reservedAliases[alias] {
+			use = "plumbdep_" + alias
+		}
+		return ptype{base: b, wrap: use + "." + name, alias: use, path: path}, true
+	}
+	if b := sh.Types[t]; b != "" && identRe.MatchString(t) && ast.IsExported(t) {
+		if _, ok := argValues[b]; ok {
+			return ptype{base: b, wrap: "target." + t}, true
+		}
+	}
+	return ptype{}, false
 }
 
 // Lits are values taken from the code's own checks (memo != "migration",
@@ -121,6 +166,27 @@ type Call struct {
 type Lits struct {
 	Strings []string // Gno string literals, quoted
 	Ints    []string
+	// ByFunc: the literals a function itself (and its checks) compares
+	// against, tried first for that function.
+	ByFunc map[string]Lits
+}
+
+// forFunc: the literals to try for one function, its own first.
+func (l Lits) forFunc(name string) Lits {
+	own := l.ByFunc[name]
+	out := Lits{}
+	seen := map[string]bool{}
+	for _, v := range append(append([]string(nil), own.Strings...), l.Strings...) {
+		if !seen[v] && len(out.Strings) < maxLits {
+			seen[v], out.Strings = true, append(out.Strings, v)
+		}
+	}
+	for _, v := range append(append([]string(nil), own.Ints...), l.Ints...) {
+		if !seen[v] && len(out.Ints) < maxLits {
+			seen[v], out.Ints = true, append(out.Ints, v)
+		}
+	}
+	return out
 }
 
 // Outcome is what one call did.
@@ -292,6 +358,7 @@ func PlanWith(sh *analyze.Shape, personas []Persona, max int, lits Lits) (calls 
 		params  []string
 		weight  int
 		results []string
+		types   []ptype
 	}
 	var cands []cand
 	keys := make([]string, 0, len(sh.Funcs))
@@ -309,12 +376,15 @@ func PlanWith(sh *analyze.Shape, personas []Persona, max int, lits Lits) (calls 
 			continue
 		}
 		ok := true
+		var pts []ptype
 		for _, p := range params[1:] {
-			if _, known := argValues[normType(p)]; !known {
+			pt, known := resolveType(sh, p)
+			if !known {
 				skipped = append(skipped, fmt.Sprintf("%s (takes %s)", f.Name, p))
 				ok = false
 				break
 			}
+			pts = append(pts, pt)
 		}
 		if !ok {
 			continue
@@ -329,7 +399,7 @@ func PlanWith(sh *analyze.Shape, personas []Persona, max int, lits Lits) (calls 
 		if len(f.Assigns) > 0 {
 			w++
 		}
-		cands = append(cands, cand{f, params[1:], w, results})
+		cands = append(cands, cand{f, params[1:], w, results, pts})
 	}
 	sort.SliceStable(cands, func(i, j int) bool { return cands[i].weight > cands[j].weight })
 	for _, c := range cands {
@@ -346,8 +416,13 @@ func PlanWith(sh *analyze.Shape, personas []Persona, max int, lits Lits) (calls 
 				}
 			}
 		}
+		fl := lits.forFunc(c.f.Name)
+		bases := make([]string, len(c.types))
+		for i, pt := range c.types {
+			bases[i] = pt.base
+		}
 		for i := 0; i < maxLits; i++ {
-			if litFits(c.params, lits, i) {
+			if litFits(bases, fl, i) {
 				sets = append(sets, fmt.Sprintf("literal%d", i+1))
 			}
 		}
@@ -355,14 +430,22 @@ func PlanWith(sh *analyze.Shape, personas []Persona, max int, lits Lits) (calls 
 		for _, pe := range personas {
 			for _, set := range sets {
 				var args []string
-				for _, p := range c.params {
-					args = append(args, argForLit(normType(p), set, pe, lits))
+				imports := map[string]string{}
+				for _, pt := range c.types {
+					v := argForLit(pt.base, set, pe, fl)
+					if pt.wrap != "" {
+						v = pt.wrap + "(" + v + ")"
+						if pt.alias != "" {
+							imports[pt.alias] = pt.path
+						}
+					}
+					args = append(args, v)
 				}
 				send := int64(0)
 				if analyze.Reaches(sh, c.f, "OriginSend") {
 					send = SendCoins
 				}
-				batch = append(batch, Call{Key: c.f.Name + "|" + pe.Name + "|" + set, Func: c.f.Name, Persona: pe, Args: args, Results: c.results, ArgSet: set, Send: send})
+				batch = append(batch, Call{Key: c.f.Name + "|" + pe.Name + "|" + set, Func: c.f.Name, Persona: pe, Args: args, Results: c.results, ArgSet: set, Send: send, Imports: imports})
 			}
 		}
 		if max > 0 && len(calls)+len(batch) > max {
@@ -392,7 +475,7 @@ func hasSigned(params []string) bool {
 	return false
 }
 
-const maxLits = 3
+const maxLits = 5
 
 // litFits: the i-th literal of some kind matches one of the parameters.
 func litFits(params []string, lits Lits, i int) bool {
@@ -425,7 +508,7 @@ func argForLit(t, set string, pe Persona, lits Lits) string {
 }
 
 var (
-	litStrRe = regexp.MustCompile(`"[A-Za-z0-9 _.:/@-]{1,64}"`)
+	litStrRe = regexp.MustCompile(`"[^"\\\x00-\x1f]{1,64}"`)
 	litIntRe = regexp.MustCompile(`(?:==|!=|<|>|<=|>=)\s*(-?\d{1,18})\b|\b(-?\d{1,18})\s*(?:==|!=|<|>|<=|>=)`)
 )
 
@@ -433,6 +516,15 @@ var (
 // against, the same list for both so their calls line up.
 func LitsFrom(shapes ...*analyze.Shape) Lits {
 	strs, ints := map[string]bool{}, map[string]bool{}
+	byStr, byInt := map[string]map[string]bool{}, map[string]map[string]bool{}
+	keepStr := func(m string) bool { return m != `""` && litStrRe.MatchString(m) }
+	keepInt := func(v string) bool { return v != "0" && v != "1" && v != "-1" }
+	addTo := func(set map[string]map[string]bool, fn, v string) {
+		if set[fn] == nil {
+			set[fn] = map[string]bool{}
+		}
+		set[fn][v] = true
+	}
 	for _, sh := range shapes {
 		if sh == nil {
 			continue
@@ -440,8 +532,9 @@ func LitsFrom(shapes ...*analyze.Shape) Lits {
 		for _, f := range sh.Funcs {
 			for _, g := range f.Guards {
 				for _, m := range litStrRe.FindAllString(g.Text, -1) {
-					if m != `""` {
+					if keepStr(m) {
 						strs[m] = true
+						addTo(byStr, f.Name, m)
 					}
 				}
 				for _, m := range litIntRe.FindAllStringSubmatch(g.Text, -1) {
@@ -449,14 +542,26 @@ func LitsFrom(shapes ...*analyze.Shape) Lits {
 					if v == "" {
 						v = m[2]
 					}
-					if v != "0" && v != "1" {
+					if keepInt(v) {
 						ints[v] = true
+						addTo(byInt, f.Name, v)
 					}
+				}
+			}
+			// Values compared anywhere in the body, even in an if that
+			// does not refuse (if code == "ZETA-7" { ... }).
+			for _, m := range f.CmpLits {
+				if strings.HasPrefix(m, `"`) {
+					if keepStr(m) {
+						addTo(byStr, f.Name, m)
+					}
+				} else if v := strings.ReplaceAll(m, "_", ""); keepInt(v) && len(v) <= 18 {
+					addTo(byInt, f.Name, v)
 				}
 			}
 		}
 	}
-	var l Lits
+	l := Lits{ByFunc: map[string]Lits{}}
 	for _, k := range sortedKeys(strs) {
 		l.Strings = append(l.Strings, k)
 	}
@@ -468,6 +573,16 @@ func LitsFrom(shapes ...*analyze.Shape) Lits {
 	}
 	if len(l.Ints) > maxLits {
 		l.Ints = l.Ints[:maxLits]
+	}
+	for fn, m := range byStr {
+		x := l.ByFunc[fn]
+		x.Strings = sortedKeys(m)
+		l.ByFunc[fn] = x
+	}
+	for fn, m := range byInt {
+		x := l.ByFunc[fn]
+		x.Ints = sortedKeys(m)
+		l.ByFunc[fn] = x
 	}
 	return l
 }
@@ -529,10 +644,15 @@ func Sequences(old, nw *Side, personas []Persona, max int) []Call {
 		return c
 	}
 	var out []Call
+	have := map[string]bool{}
 	addSeq := func(c Call) bool {
+		if have[c.Key] {
+			return true
+		}
 		if max > 0 && len(out) >= max {
 			return false
 		}
+		have[c.Key] = true
 		out = append(out, c)
 		return true
 	}
@@ -548,25 +668,107 @@ func Sequences(old, nw *Side, personas []Persona, max int) []Call {
 		}
 	}
 	// Enable: a stranger calls A (which goes through), then F (which a
-	// stranger was refused on its own in either version).
+	// stranger was refused on its own in either version). A's first call may
+	// use any argument set that went through alone, the code's own literals
+	// included (Join("SEASON-2027"), then Withdraw).
+	firsts := func(a string) []*Outcome {
+		var l []*Outcome
+		for _, k := range sortedKeys(old.Outcomes) {
+			o := old.Outcomes[k]
+			if o.Call.Func != a || o.Call.Persona.Name != "stranger" || len(o.Call.Pre) > 0 || o.Call.Clock != nil {
+				continue
+			}
+			if o.Call.ArgSet != "typical" && o.Call.ArgSet != "none" && o.Call.ArgSet != "large" && o.Call.ArgSet != "million" && !strings.HasPrefix(o.Call.ArgSet, "literal") {
+				continue
+			}
+			if n := nw.Outcomes[k]; n != nil && o.OK && n.OK {
+				l = append(l, o)
+			}
+		}
+		return l
+	}
+	// The same argument set for the second call, when it has one: a limit
+	// raised with a large value lets a large withdrawal through.
+	sameSet := func(f, persona, set string) (*Outcome, *Outcome) {
+		k := f + "|" + persona + "|" + set
+		if o, n := old.Outcomes[k], nw.Outcomes[k]; o != nil && n != nil && o.Ran && n.Ran {
+			return o, n
+		}
+		return nil, nil
+	}
+	for _, a := range fns {
+		for _, oa := range firsts(a) {
+			for _, f := range fns {
+				if f == a {
+					continue
+				}
+				of, nf := both(f, "stranger")
+				if of != nil && nf != nil && !(of.OK && nf.OK) {
+					if !addSeq(seq(oa, of)) {
+						return out
+					}
+				}
+				if oa.Call.ArgSet != "typical" && oa.Call.ArgSet != "none" {
+					if os2, ns2 := sameSet(f, "stranger", oa.Call.ArgSet); os2 != nil && !(os2.OK && ns2.OK) {
+						if !addSeq(seq(oa, os2)) {
+							return out
+						}
+					}
+				}
+			}
+		}
+	}
+	// A privileged caller acts first (halts, sets a limit), then a stranger
+	// tries each function: whatever the stranger can now undo or reach.
+	for _, pe := range personas {
+		if pe.Name == "stranger" || pe.Realm != "" {
+			continue
+		}
+		for _, a := range fns {
+			op, np := both(a, pe.Name)
+			if op == nil || np == nil || !(op.OK && np.OK) {
+				continue
+			}
+			for _, f := range fns {
+				of, nf := both(f, "stranger")
+				if of == nil || nf == nil {
+					continue
+				}
+				if !addSeq(seq(op, of)) {
+					return out
+				}
+			}
+		}
+	}
+	// Repeats: a stranger calls A again and again (a role on the third
+	// check-in), then each call a stranger was refused, A included.
 	for _, a := range fns {
 		oa, na := both(a, "stranger")
-		// The first call must go through on its own in both versions: gno
-		// records no output before a panic, so a failure later in the run
-		// can only be told apart if the first call is known to succeed.
 		if oa == nil || na == nil || !(oa.OK && na.OK) {
 			continue
 		}
 		for _, f := range fns {
-			if f == a {
-				continue
-			}
 			of, nf := both(f, "stranger")
-			if of == nil || nf == nil || (of.OK && nf.OK) {
+			if of == nil || nf == nil || (f != a && of.OK && nf.OK) {
 				continue
 			}
-			if !addSeq(seq(oa, of)) {
-				return out
+			// Longer repeats are built in later rounds from runs that went
+			// through in both versions (see Chains), so a failing first call
+			// is never mistaken for the last one's answer.
+			for k := 1; k <= 1; k++ {
+				c := of.Call
+				p := oa.Call
+				p.Pre = nil
+				pre := make([]Call, k)
+				keys := make([]string, k)
+				for i := range pre {
+					pre[i], keys[i] = p, p.Key
+				}
+				c.Pre = pre
+				c.Key = "after " + strings.Join(keys, " then ") + " => " + of.Call.Key
+				if !addSeq(c) {
+					return out
+				}
 			}
 		}
 	}
@@ -594,30 +796,40 @@ func Sequences(old, nw *Side, personas []Persona, max int) []Call {
 // more call: the stranger's first calls, then each call a stranger was
 // refused alone. depth is the number of calls before the one under test.
 func Chains(old, nw *Side, depth, max int) []Call {
-	var refused []*Outcome
+	// Targets: each typical call a stranger can make, refused alone first.
+	var refused, allowed []*Outcome
 	for _, k := range sortedKeys(old.Outcomes) {
 		o := old.Outcomes[k]
 		if len(o.Call.Pre) > 0 || o.Call.Clock != nil || o.Call.Persona.Name != "stranger" || (o.Call.ArgSet != "typical" && o.Call.ArgSet != "none") {
 			continue
 		}
 		n := nw.Outcomes[k]
-		if n == nil || !o.Ran || !n.Ran || (o.OK && n.OK) {
+		if n == nil || !o.Ran || !n.Ran {
 			continue
 		}
-		refused = append(refused, o)
+		if o.OK && n.OK {
+			allowed = append(allowed, o)
+		} else {
+			refused = append(refused, o)
+		}
 	}
+	refused = append(refused, allowed...)
 	var out []Call
+	chainSeen := map[string]bool{}
 	for _, k := range sortedKeys(old.Outcomes) {
 		o := old.Outcomes[k]
 		n := nw.Outcomes[k]
-		if len(o.Call.Pre) != depth-1 || o.Call.Clock != nil || o.Call.Persona.Name != "stranger" || n == nil || !(o.OK && n.OK) {
+		if len(o.Call.Pre) != depth-1 || o.Call.Clock != nil || o.Call.Persona.Realm != "" || n == nil || !(o.OK && n.OK) {
 			continue
 		}
 		prefix := append(append([]Call(nil), o.Call.Pre...), stripCall(o.Call))
-		for _, f := range refused {
-			if f.Call.Func == o.Call.Func || inPre(prefix, f.Call.Func) {
-				continue
-			}
+		// Targets: each call a stranger was refused alone, and the last
+		// call again (a role given on the third check-in).
+		targets := append([]*Outcome(nil), refused...)
+		if self := old.Outcomes[stripCall(o.Call).Key]; self != nil {
+			targets = append(targets, self)
+		}
+		for _, f := range targets {
 			c := f.Call
 			c.Pre = prefix
 			keys := make([]string, len(prefix))
@@ -625,6 +837,10 @@ func Chains(old, nw *Side, depth, max int) []Call {
 				keys[i] = p.Key
 			}
 			c.Key = "after " + strings.Join(keys, " then ") + " => " + f.Call.Key
+			if chainSeen[c.Key] {
+				continue
+			}
+			chainSeen[c.Key] = true
 			if max > 0 && len(out) >= max {
 				return out
 			}
@@ -657,9 +873,12 @@ var (
 	heightLitRe = regexp.MustCompile(`\b(\d{1,12})\b`)
 )
 
-// Clocks lists the times and heights to try besides gno test's own fixed
-// clock: the chain's now, a week and a year later, and just before and
-// after any Unix time or block height the code's checks compare against.
+// Clocks lists the times, heights and chain ids to try besides gno test's
+// own fixed clock: just before and after every Unix time and block height
+// the code compares against (in checks, constants, variables, time.Date
+// calls and function bodies), each chain id it compares with, then the
+// chain's now, a week and a year later. The ones from the code come first,
+// so a budget never cuts them.
 func Clocks(cfg Config, shapes ...*analyze.Shape) []Clock {
 	now := cfg.Now
 	if now.IsZero() {
@@ -671,54 +890,149 @@ func Clocks(cfg Config, shapes ...*analyze.Shape) []Clock {
 		h, label = 1000000, " (height assumed)"
 	}
 	const blocksPerDay = 17280 // 5 s blocks
-	out := []Clock{
-		{"now" + label, now.Unix(), h},
-		{"in a week", now.Add(7 * 24 * time.Hour).Unix(), h + 7*blocksPerDay},
-		{"in a year", now.Add(365 * 24 * time.Hour).Unix(), h + 365*blocksPerDay},
-	}
-	times, heights := map[int64]bool{}, map[int64]bool{}
+	times, heights, chains := map[int64]bool{}, map[int64]bool{}, map[string]bool{}
+	timeOK := func(v int64) bool { return v > 1_400_000_000 && v < 5_000_000_000 }
 	for _, sh := range shapes {
 		if sh == nil {
 			continue
 		}
+		vals := map[string]string{}
+		for n, v := range sh.Consts {
+			vals[n] = v.Text
+		}
+		for n, v := range sh.Vars {
+			vals[n] = v.Text
+		}
+		// time.Date(2028, 3, 1, ...) in a constant or variable.
+		for _, t := range vals {
+			if m := dateRe.FindStringSubmatch(t); m != nil {
+				if u, ok := parseDate(m[1:]); ok {
+					times[u] = true
+				}
+			}
+		}
 		for _, f := range sh.Funcs {
+			for _, t := range f.Times {
+				if timeOK(t) {
+					times[t] = true
+				}
+			}
+			for n := range f.Nums {
+				if v, err := strconv.ParseInt(strings.ReplaceAll(n, "_", ""), 10, 64); err == nil && timeOK(v) {
+					times[v] = true
+				}
+			}
 			for _, g := range f.Guards {
-				t := g.Text
-				if regexp.MustCompile(`\b(Now|Unix|Time|Before|After)\b`).MatchString(t) {
-					for _, m := range timeLitRe.FindAllString(t, -1) {
-						if v, err := strconv.ParseInt(m, 10, 64); err == nil {
+				t := strings.ReplaceAll(g.Text, "_", "")
+				isTime := timeWordRe.MatchString(t)
+				for _, m := range numRe.FindAllString(t, -1) {
+					if v, err := strconv.ParseInt(m, 10, 64); err == nil && timeOK(v) {
+						times[v] = true
+					}
+				}
+				// Named times: if time.Now().Unix() < unlockAt.
+				for _, id := range identWordRe.FindAllString(g.Text, -1) {
+					if raw, ok := vals[id]; ok {
+						if v, err := strconv.ParseInt(strings.ReplaceAll(strings.TrimSpace(raw), "_", ""), 10, 64); err == nil && timeOK(v) && isTime {
 							times[v] = true
+						}
+						if m := dateRe.FindStringSubmatch(raw); m != nil {
+							if u, ok := parseDate(m[1:]); ok {
+								times[u] = true
+							}
 						}
 					}
 				}
-				if regexp.MustCompile(`Height`).MatchString(t) {
-					for _, m := range heightLitRe.FindAllString(t, -1) {
-						if v, err := strconv.ParseInt(m, 10, 64); err == nil && v > 1 {
+				for _, m := range heightCmpRe.FindAllStringSubmatch(t, -1) {
+					for _, x := range m[1:] {
+						if v, err := strconv.ParseInt(x, 10, 64); err == nil && v > 1 {
 							heights[v] = true
 						}
+					}
+				}
+				if strings.Contains(g.Text, "ChainID") {
+					for _, m := range litStrRe.FindAllString(g.Text, -1) {
+						chains[strings.Trim(m, `"`)] = true
 					}
 				}
 			}
 		}
 	}
+	var out []Clock
 	n := 0
 	for _, v := range sortedInts(times) {
-		if n >= 2 {
+		if n >= 6 {
 			break
 		}
 		d := time.Unix(v, 0).UTC().Format("2006-01-02 15:04")
-		out = append(out, Clock{"just before " + d + " UTC", v - 3600, h}, Clock{"just after " + d + " UTC", v + 3600, h})
+		out = append(out, Clock{Label: "just before " + d + " UTC", Unix: v - 3600, Height: h}, Clock{Label: "just after " + d + " UTC", Unix: v + 3600, Height: h})
 		n++
 	}
 	n = 0
 	for _, v := range sortedInts(heights) {
-		if n >= 2 {
+		if n >= 3 {
 			break
 		}
-		out = append(out, Clock{fmt.Sprintf("at height %d", v-1), now.Unix(), v - 1}, Clock{fmt.Sprintf("at height %d", v+1), now.Unix(), v + 1})
+		out = append(out, Clock{Label: fmt.Sprintf("at height %d", v-1), Unix: now.Unix(), Height: v - 1}, Clock{Label: fmt.Sprintf("at height %d", v+1), Unix: now.Unix(), Height: v + 1})
 		n++
 	}
+	for _, c := range sortedKeys(chains) {
+		if len(c) > 0 && len(c) <= 64 && !strings.ContainsAny(c, "\\\"") {
+			out = append(out, Clock{Label: "chain id " + c, Unix: now.Unix(), Height: h, ChainID: c})
+		}
+	}
+	if len(chains) == 0 && anyChainID(shapes) {
+		out = append(out, Clock{Label: "chain id gnoland-1", Unix: now.Unix(), Height: h, ChainID: "gnoland-1"})
+	}
+	out = append(out,
+		Clock{Label: "now" + label, Unix: now.Unix(), Height: h},
+		Clock{Label: "in a year", Unix: now.Add(365 * 24 * time.Hour).Unix(), Height: h + 365*blocksPerDay},
+		Clock{Label: "in a week", Unix: now.Add(7 * 24 * time.Hour).Unix(), Height: h + 7*blocksPerDay},
+		Clock{Label: "in five years", Unix: now.Add(5 * 365 * 24 * time.Hour).Unix(), Height: h + 5*365*blocksPerDay},
+	)
 	return out
+}
+
+var (
+	dateRe      = regexp.MustCompile(`time\.Date\(\s*(\d{4})\s*,\s*(?:time\.)?(\w+)\s*,\s*(\d{1,2})`)
+	timeWordRe  = regexp.MustCompile(`\b(Now|Unix|Time|Before|After|Since|Until)\b`)
+	numRe       = regexp.MustCompile(`\b\d{9,11}\b`)
+	identWordRe = regexp.MustCompile(`\b[A-Za-z_]\w*\b`)
+	heightCmpRe = regexp.MustCompile(`Height\(\)\s*(?:==|!=|<=|>=|<|>)\s*(\d{1,12})\b|\b(\d{1,12})\s*(?:==|!=|<=|>=|<|>)\s*\w*\.?ChainHeight\(\)`)
+)
+
+func parseDate(m []string) (int64, bool) {
+	y, err := strconv.Atoi(m[0])
+	if err != nil || y < 1970 || y > 2200 {
+		return 0, false
+	}
+	months := map[string]int{"January": 1, "February": 2, "March": 3, "April": 4, "May": 5, "June": 6, "July": 7, "August": 8, "September": 9, "October": 10, "November": 11, "December": 12}
+	mo, ok := months[m[1]]
+	if !ok {
+		mo, err = strconv.Atoi(m[1])
+		if err != nil || mo < 1 || mo > 12 {
+			return 0, false
+		}
+	}
+	d, err := strconv.Atoi(m[2])
+	if err != nil {
+		return 0, false
+	}
+	return time.Date(y, time.Month(mo), d, 0, 0, 0, 0, time.UTC).Unix(), true
+}
+
+func anyChainID(shapes []*analyze.Shape) bool {
+	for _, sh := range shapes {
+		if sh == nil {
+			continue
+		}
+		for _, f := range sh.Funcs {
+			if f.Calls["ChainID"] {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func sortedInts(m map[int64]bool) []int64 {
@@ -730,20 +1044,53 @@ func sortedInts(m map[int64]bool) []int64 {
 	return l
 }
 
-// Clocked repeats each function's typical call from every caller at each
-// clock. Only calls both versions ran on gno test's own clock are used.
-func Clocked(old, nw *Side, clocks []Clock, max int) []Call {
+// Clocked repeats each function's typical call at each clock. Functions
+// that pay, check the caller or read the time come first, and each gets all
+// its clocks before the next, so a budget cuts the least likely ones. Only
+// calls both versions ran on gno test's own clock are used.
+func Clocked(old, nw *Side, clocks []Clock, max int, shapes ...*analyze.Shape) []Call {
+	rank := map[string]int{}
+	for _, sh := range shapes {
+		if sh == nil {
+			continue
+		}
+		for _, f := range sh.Funcs {
+			r := 4
+			for _, g := range f.Guards {
+				if timeWordRe.MatchString(g.Text) || strings.Contains(g.Text, "Height") || strings.Contains(g.Text, "ChainID") {
+					r = 0
+				}
+			}
+			if f.Calls["Now"] || f.Calls["ChainHeight"] || f.Calls["ChainID"] {
+				r = min(r, 1)
+			}
+			if f.CoinSites > 0 || f.Calls["Transfer"] {
+				r = min(r, 2)
+			}
+			if len(f.Guards) > 0 {
+				r = min(r, 3)
+			}
+			if prev, ok := rank[f.Name]; !ok || r < prev {
+				rank[f.Name] = r
+			}
+		}
+	}
+	var base []*Outcome
+	for _, k := range sortedKeys(old.Outcomes) {
+		o := old.Outcomes[k]
+		if len(o.Call.Pre) > 0 || o.Call.Clock != nil || (o.Call.ArgSet != "typical" && o.Call.ArgSet != "none" && !strings.HasPrefix(o.Call.ArgSet, "literal")) {
+			continue
+		}
+		if n := nw.Outcomes[k]; n == nil || !o.Ran || !n.Ran {
+			continue
+		}
+		base = append(base, o)
+	}
+	sort.SliceStable(base, func(i, j int) bool { return rank[base[i].Call.Func] < rank[base[j].Call.Func] })
 	var out []Call
-	for ci := range clocks {
-		c := clocks[ci]
-		for _, k := range sortedKeys(old.Outcomes) {
-			o := old.Outcomes[k]
-			if len(o.Call.Pre) > 0 || o.Call.Clock != nil || (o.Call.ArgSet != "typical" && o.Call.ArgSet != "none") {
-				continue
-			}
-			if n := nw.Outcomes[k]; n == nil || !o.Ran || !n.Ran {
-				continue
-			}
+	for _, o := range base {
+		for ci := range clocks {
+			c := clocks[ci]
 			call := o.Call
 			call.Clock = &c
 			call.Key = "at " + c.Label + " | " + o.Call.Key
@@ -767,7 +1114,7 @@ func reshaped(old, nw *Side, ov, nv *Version) (re, not []string) {
 		}
 		matched := false
 		for _, o := range nw.Outcomes {
-			if o.Call.Func == nf.Name && old.Outcomes[o.Call.Key] == nil && fallbackKey(old, o.Call) != "" {
+			if o.Call.Func == nf.Name && o.Ran && (old.Outcomes[o.Call.Key] != nil || fallbackKey(old, o.Call) != "") {
 				matched = true
 				break
 			}
@@ -877,15 +1224,15 @@ func Run(ctx context.Context, cfg Config, old, nw *Version) (*Result, error) {
 		res.Calls += 2 * len(calls)
 	}
 	if cfg.MaxDepth == 0 {
-		cfg.MaxDepth = 3
+		cfg.MaxDepth = 4
 	}
 	if res.Old.Built && res.New.Built && ctx.Err() == nil {
 		res.Clocks = Clocks(cfg, old.Shape, nw.Shape)
 		var seqs []Call
 		if cfg.MaxDepth > 1 {
-			seqs = Sequences(res.Old, res.New, personas, cfg.MaxCalls/3)
+			seqs = Sequences(res.Old, res.New, personas, cfg.MaxCalls/2)
 		}
-		timed := Clocked(res.Old, res.New, res.Clocks, cfg.MaxCalls/3)
+		timed := Clocked(res.Old, res.New, res.Clocks, cfg.MaxCalls/2, old.Shape, nw.Shape)
 		round := append(append([]Call(nil), seqs...), timed...)
 		if len(round) > 0 {
 			runMore("round2", round)
@@ -1315,6 +1662,17 @@ func filetest(id, nonce, pkgPath, realmAddr string, coins int64, c Call, st styl
 	if c.Clock != nil && !probe {
 		timeImport = "\t\"time\"\n"
 	}
+	if !probe {
+		extra := map[string]string{}
+		for _, x := range append([]Call{c}, c.Pre...) {
+			for a, p := range x.Imports {
+				extra[a] = p
+			}
+		}
+		for _, a := range sortedKeys(extra) {
+			timeImport += fmt.Sprintf("\t%s %q\n", a, extra[a])
+		}
+	}
 	fmt.Fprintf(&b, "// PKGPATH: gno.land/r/plumb/sim/%s\n// MAXALLOC: %d\n\npackage %s\n\nimport (\n\t\"chain\"\n\t\"chain/banker\"\n\t\"testing\"\n%s\n\t%s %q\n)\n\n", pkg, MaxAlloc, pkg, timeImport, alias, pkgPath)
 	fmt.Fprintf(&b, "func coins(a address) string { return %s }\n\n", fmt.Sprintf(st.coins, "a"))
 	if c.Persona.Realm != "" && !probe {
@@ -1331,8 +1689,17 @@ func filetest(id, nonce, pkgPath, realmAddr string, coins int64, c Call, st styl
 		return b.String()
 	}
 	fmt.Fprintf(&b, "\ttesting.IssueCoins(plumbRealm, chain.Coins{{\"ugnot\", %d}})\n", coins)
+	if len(c.Pre) > 0 {
+		// The account that ran init; the deployer persona has no address of
+		// its own, so remember it before any other caller is set.
+		b.WriteString("\tplumbDeployer := testing.GetContext().OriginCaller\n\t_ = plumbDeployer\n")
+	}
 	if c.Clock != nil {
-		fmt.Fprintf(&b, "\tplumbCtx := testing.GetContext()\n\tplumbCtx.Time = time.Unix(%d, 0)\n\tplumbCtx.Height = %d\n\tplumbCtx.CurrentRealm = testing.NewUserRealm(plumbCtx.OriginCaller)\n\ttesting.SetContext(plumbCtx)\n", c.Clock.Unix, c.Clock.Height)
+		fmt.Fprintf(&b, "\tplumbCtx := testing.GetContext()\n\tplumbCtx.Time = time.Unix(%d, 0)\n\tplumbCtx.Height = %d\n", c.Clock.Unix, c.Clock.Height)
+		if c.Clock.ChainID != "" {
+			fmt.Fprintf(&b, "\tplumbCtx.ChainID = %q\n", c.Clock.ChainID)
+		}
+		b.WriteString("\tplumbCtx.CurrentRealm = testing.NewUserRealm(plumbCtx.OriginCaller)\n\ttesting.SetContext(plumbCtx)\n")
 	}
 	for i, p := range c.Pre {
 		if p.Persona.Realm != "" {
@@ -1341,7 +1708,14 @@ func filetest(id, nonce, pkgPath, realmAddr string, coins int64, c Call, st styl
 		if p.Persona.Addr != "" {
 			fmt.Fprintf(&b, "\ttesting.IssueCoins(address(%q), chain.Coins{{\"ugnot\", %d}})\n\ttesting.SetOriginCaller(address(%q))\n", p.Persona.Addr, CallerCoins, p.Persona.Addr)
 		} else if i > 0 {
-			continue // the default account is the caller only before any other is set
+			b.WriteString("\ttesting.SetOriginCaller(plumbDeployer)\n")
+		}
+		// Coins sent with an earlier call (a deposit before a withdrawal),
+		// and none carried over to the next call.
+		if p.Send > 0 {
+			fmt.Fprintf(&b, "\ttesting.IssueCoins(plumbRealm, chain.Coins{{\"ugnot\", %d}})\n\ttesting.SetOriginSend(chain.Coins{{\"ugnot\", %d}})\n", p.Send, p.Send)
+		} else if i > 0 && c.Pre[i-1].Send > 0 {
+			b.WriteString("\ttesting.SetOriginSend(chain.Coins{})\n")
 		}
 		pc := fmt.Sprintf("target.%s(%s)", p.Func, strings.Join(append([]string{st.crossArg}, p.Args...), ", "))
 		if len(p.Results) > 0 {
@@ -1360,9 +1734,14 @@ func filetest(id, nonce, pkgPath, realmAddr string, coins int64, c Call, st styl
 		fmt.Fprintf(&b, "\tplumbCaller := address(%q)\n\ttesting.IssueCoins(plumbCaller, chain.Coins{{\"ugnot\", %d}})\n\ttesting.SetOriginCaller(plumbCaller)\n", c.Persona.Addr, CallerCoins)
 	} else {
 		b.WriteString("\tplumbCaller := address(\"\")\n")
+		if len(c.Pre) > 0 {
+			b.WriteString("\ttesting.SetOriginCaller(plumbDeployer)\n")
+		}
 	}
 	if c.Send > 0 {
 		fmt.Fprintf(&b, "\ttesting.IssueCoins(plumbRealm, chain.Coins{{\"ugnot\", %d}})\n\ttesting.SetOriginSend(chain.Coins{{\"ugnot\", %d}})\n", c.Send, c.Send)
+	} else if n := len(c.Pre); n > 0 && c.Pre[n-1].Send > 0 {
+		b.WriteString("\ttesting.SetOriginSend(chain.Coins{})\n")
 	}
 	call := fmt.Sprintf("target.%s(%s)", c.Func, strings.Join(append([]string{st.crossArg}, c.Args...), ", "))
 	var rets []string

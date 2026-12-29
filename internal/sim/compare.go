@@ -81,6 +81,12 @@ func Compare(old, nw *Side, ov, nv *Version) []Diff {
 		if !o.Ran {
 			continue
 		}
+		// Same argument-set name, but the function's inputs changed: the
+		// arguments mean different things, so compare as for changed inputs.
+		if of, nf := ov.Shape.Funcs[n.Call.Func], nv.Shape.Funcs[n.Call.Func]; !fallback && of != nil && nf != nil && of.Sig != nf.Sig {
+			fallback = true
+			who += " (its inputs changed; compared with the old call of the same name)"
+		}
 		switch {
 		case !o.OK && n.OK:
 			sev := analyze.Medium
@@ -93,7 +99,22 @@ func Compare(old, nw *Side, ov, nv *Version) []Diff {
 					moved = fmt.Sprintf(", and the realm went from %d to %d ugnot", before, after)
 				}
 			}
+			// The same function called again after it went through once: a
+			// refusal turned into a quiet return reads the same here, so it
+			// is a medium unless coins moved.
+			if len(n.Call.Pre) > 0 && n.Call.Pre[len(n.Call.Pre)-1].Func == n.Call.Func && moved == "" && sev == analyze.High {
+				sev = analyze.Medium
+				moved = " (it may only return early now; check whether the second call changes anything)"
+			}
 			add(n.Call.Func, "now-allows", sev, fmt.Sprintf("%s: refused before (%s), goes through now%s", who, clip(o.Error, 80), moved))
+		case fallback && o.OK && n.OK && outsider(n.Call.Persona):
+			// The inputs differ, so amounts are compared only for what an
+			// outsider takes out of the realm.
+			oa, ok1 := ugnot(o.RealmAfter)
+			na, ok2 := ugnot(n.RealmAfter)
+			if ok1 && ok2 && na < oa {
+				add(n.Call.Func, "pays-differently", analyze.High, fmt.Sprintf("%s: the realm kept %s before and %s now", who, orNone(o.RealmAfter), orNone(n.RealmAfter)))
+			}
 		case fallback:
 			// The inputs differ, so only a caller let in now is comparable.
 		case o.OK && !n.OK:
