@@ -325,6 +325,7 @@ func Compare(old, new *Shape) []Finding {
 		out = append(out, f)
 	}
 	realm := new.IsRealm || old.IsRealm
+	new.renames = findRenames(old, new)
 
 	for _, name := range new.Unparsed {
 		add(Finding{Severity: Info, Rule: RuleApproximate, File: name,
@@ -360,6 +361,12 @@ func Compare(old, new *Shape) []Finding {
 			usedCallerBefore = true
 		}
 	}
+	removedByName := map[string]string{}
+	for p := range old.Imports {
+		if _, still := new.Imports[p]; !still {
+			removedByName[importName(p)] = p
+		}
+	}
 	for _, p := range sortedKeys(new.Imports) {
 		if _, ok := old.Imports[p]; ok {
 			continue
@@ -367,7 +374,20 @@ func Compare(old, new *Shape) []Finding {
 		loc := new.Imports[p]
 		f := Finding{Severity: Low, Rule: RuleNewImport, File: loc.File, Line: loc.Line,
 			Title: "New import: " + p, Detail: "The new version depends on " + p + "."}
+		was, swapped := removedByName[importName(p)]
 		switch {
+		case swapped && importStem(was) != importStem(p):
+			f.Severity, f.Title = High, "Import swapped for one with the same name: "+p
+			if !realm {
+				f.Severity = Medium
+			}
+			f.Detail = fmt.Sprintf("The old version imported %s; the new one imports %s, which is used under the same name, so the code reads the same. Check who publishes the new package and what it does.", was, p)
+		case swapped:
+			f.Detail = fmt.Sprintf("The new version moves from %s to %s (a new version of the same package). Read what changed in it.", was, p)
+			if realm && usedByPayer(new, importName(p)) {
+				f.Severity = Medium
+				f.Detail += " Code that moves funds uses it, so a change in its maths can change an amount."
+			}
 		case (strings.HasSuffix(p, "/unsafe") || p == "unsafe") && usedCallerBefore:
 			f.Detail = "The new version imports " + p + ". The old version already read the caller through the standard library, so this is most likely the library move to unsafe; read the uses to be sure."
 		case strings.HasSuffix(p, "/unsafe") || p == "unsafe":
@@ -403,7 +423,7 @@ func Compare(old, new *Shape) []Finding {
 			continue
 		}
 		sev := Low
-		if policyNameRe.MatchString(k) || chargeWhy(old, new, k) != "" {
+		if policyNameRe.MatchString(k) || chargeWhy(old, new, k) != "" || usedByPayer(new, k) || usedByPayer(old, k) {
 			sev = Medium
 		}
 		if w := chargeWhy(old, new, k); w != "" && w != "name" && realm {
@@ -417,7 +437,8 @@ func Compare(old, new *Shape) []Finding {
 	for _, k := range sortedKeys(new.Vars) {
 		o, n := old.Vars[k], new.Vars[k]
 		why := chargeWhy(old, new, k)
-		if o != nil && normCode(o.Text) != normCode(n.Text) && n.Text != "" && (policyNameRe.MatchString(k) || why != "") && (isLiteralish(o.Text) || isLiteralish(n.Text)) {
+		setting := policyNameRe.MatchString(k) || why != "" || new.DenomVar(k) || old.DenomVar(k) || usedByPayer(new, k)
+		if o != nil && normCode(o.Text) != normCode(n.Text) && n.Text != "" && setting && (isLiteralish(o.Text) || isLiteralish(n.Text)) {
 			sev := Medium
 			if why != "" && realm {
 				sev = High
@@ -456,6 +477,7 @@ func newFunction(add func(Finding), realm bool, k string, n *Func, sh *Shape) {
 	}
 	if realm {
 		chargeChanges(add, k, nil, n, sh, isEntry(n) || n.Crossing)
+		roleWrites(add, k, nil, n, sh, isEntry(n) || n.Crossing)
 	}
 	if !isEntry(n) {
 		return
@@ -488,6 +510,7 @@ func newFunction(add func(Finding), realm bool, k string, n *Func, sh *Shape) {
 		Detail: fmt.Sprintf("%s is new and %s.%s Signature: %s", k, kindOf(sh, n), why, n.Sig)})
 	if realm {
 		storedWrite(add, k, nil, n, sh)
+		handsOutMethods(add, k, nil, n, sh)
 	}
 	if n.Callback && realm && n.Crossing {
 		add(Finding{Severity: Medium, Rule: RuleCallback, Func: k, File: n.File, Line: n.Line, Approx: n.Approx,
@@ -514,10 +537,10 @@ func chargeText(sh *Shape, v string) string {
 // with the authority of the realm that owns the receiver), so anyone holding
 // such a value can change it through the method, crossing or not.
 func storedWrite(add func(Finding), k string, o, n *Func, sh *Shape) {
-	if n.Recv == "" || !n.RecvPtr || n.RecvVar == "" || !n.Exported || n.Crossing || !n.Assigns[n.RecvVar] {
+	if n.Recv == "" || n.RecvVar == "" || !n.Exported || n.Crossing || !writesRecv(n) {
 		return
 	}
-	if o != nil && o.RecvVar != "" && o.Assigns[o.RecvVar] {
+	if o != nil && writesRecv(o) {
 		return
 	}
 	sev, where := Medium, "values of "+n.Recv+" are kept in the realm's state"
@@ -537,6 +560,118 @@ func storedWrite(add func(Finding), k string, o, n *Func, sh *Shape) {
 		Detail: fmt.Sprintf("%s %s changes the %s it is called on, without taking `cur realm`, and %s. Code that holds one can call it, and it runs with this realm's authority. Check who can reach these values and what the method lets them change.", k, what, n.Recv, where)})
 }
 
+// usedByPayer reports whether a function that moves funds uses name.
+func usedByPayer(sh *Shape, name string) bool {
+	for _, k := range sortedKeys(sh.Funcs) {
+		f := sh.Funcs[k]
+		if !f.Idents[name] {
+			continue
+		}
+		if c, _ := reaches(sh, f, coinCalls); c != "" {
+			return true
+		}
+		if t, _ := reaches(sh, f, tokenCalls); t != "" {
+			return true
+		}
+	}
+	return false
+}
+
+// writesRecv reports whether a method changes the value it is called on:
+// through a pointer receiver (or a local that holds it), or, for a value
+// receiver, through a pointer, map or tree inside it (c.p.x = .., c.m[k] = ..,
+// c.tree.Set(..)), which the copy shares with the original.
+func writesRecv(f *Func) bool {
+	for _, w := range f.RecvWrites {
+		if f.RecvPtr || strings.Count(w, ".") >= 2 || strings.Contains(w, "[") {
+			return true
+		}
+	}
+	return false
+}
+
+// handsOutMethods reports an exported function that newly returns a method
+// value whose method changes the data it belongs to (return box.setOwner):
+// whoever gets it can call it with this realm's authority.
+func handsOutMethods(add func(Finding), k string, o, n *Func, sh *Shape) {
+	if !n.Exported {
+		return
+	}
+	for _, m := range sortedKeys(n.RetMethods) {
+		if o != nil && o.RetMethods[m] {
+			continue
+		}
+		for _, g := range sh.byName()[m] {
+			if g.Recv != "" && writesRecv(g) {
+				add(Finding{Severity: High, Rule: RuleStoredWrite, Func: k, File: n.File, Line: n.Line, Approx: n.Approx,
+					Title:  "Hands out a method that changes stored data: " + k,
+					Detail: fmt.Sprintf("%s returns %s as a value. %s changes the %s it belongs to, and whoever holds the value can call it with this realm's authority.", k, g.Key, g.Key, g.Recv)})
+				break
+			}
+		}
+	}
+}
+
+// deepCoinSites counts payment sites in fn and the package helpers it calls.
+func deepCoinSites(sh *Shape, fn *Func) int {
+	n := 0
+	walk(sh, fn, func(f *Func, _ int, in *Shape) {
+		if in == sh {
+			n += f.CoinSites
+		}
+	})
+	return n
+}
+
+// deepBags adds up a maths bag over fn and the package helpers it calls.
+func deepBags(sh *Shape, fn *Func) [4]map[string]int {
+	var out [4]map[string]int
+	for i := range out {
+		out[i] = map[string]int{}
+	}
+	walk(sh, fn, func(f *Func, _ int, in *Shape) {
+		if in != sh {
+			return
+		}
+		for i, b := range []map[string]int{f.Nums, f.Denoms, f.Ops, f.OpSeqs} {
+			for k, v := range b {
+				out[i][k] += v
+			}
+		}
+	})
+	return out
+}
+
+func sameBag(a, b map[string]int) bool {
+	l, g := bagDiff(a, b)
+	return len(l)+len(g) == 0
+}
+
+// paidThrough reports whether fn is reached from an entry function that
+// pays, so its numbers can change an amount.
+func paidThrough(sh *Shape, fn *Func) bool {
+	if sh.payReach == nil {
+		sh.payReach = map[*Func]bool{}
+		for _, k := range sortedKeys(sh.Funcs) {
+			f := sh.Funcs[k]
+			if !(isEntry(f) || f.Crossing) {
+				continue
+			}
+			c, _ := reaches(sh, f, coinCalls)
+			t, _ := reaches(sh, f, tokenCalls)
+			if c == "" && t == "" {
+				continue
+			}
+			walk(sh, f, func(g *Func, _ int, in *Shape) {
+				if in == sh {
+					sh.payReach[g] = true
+				}
+			})
+		}
+	}
+	return sh.payReach[fn]
+}
+
 // maths reports numbers, coin denominations and operators that changed
 // inside a function (outside its checks, which PL06 compares), so a fee
 // going from 1% to 10% or a + becoming a - is pointed out.
@@ -545,22 +680,35 @@ func maths(add func(Finding), realm bool, k string, o, n *Func, oldS, newS *Shap
 		return
 	}
 	numLost, numGot := bagDiff(o.Nums, n.Nums)
+	loopLost, loopGot := bagDiff(o.LoopNums, n.LoopNums)
 	denLost, denGot := bagDiff(o.Denoms, n.Denoms)
 	opLost, opGot := bagDiff(o.Ops, n.Ops)
-	// Operators added or removed with new or deleted code are expected; an
-	// operator swapped for another (+ became -) is not.
-	if len(numLost)+len(numGot)+len(denLost)+len(denGot) == 0 && (len(opLost) == 0 || len(opGot) == 0) {
-		return
-	}
-	if len(numLost)+len(numGot)+len(denLost)+len(denGot)+len(opLost)+len(opGot) == 0 {
-		return
-	}
+	seqLost, seqGot := bagDiff(o.OpSeqs, n.OpSeqs)
 	pays := func(sh *Shape, f *Func) bool {
 		c, _ := reaches(sh, f, coinCalls)
 		t, _ := reaches(sh, f, tokenCalls)
 		return c != "" || t != ""
 	}
-	money := pays(oldS, o) || pays(newS, n)
+	money := pays(oldS, o) || pays(newS, n) || paidThrough(newS, n) || paidThrough(oldS, o)
+	if money {
+		// Where money moves, a loop bound can multiply a payment.
+		numLost, numGot = append(numLost, loopLost...), append(numGot, loopGot...)
+	}
+	nums := len(numLost) + len(numGot) + len(denLost) + len(denGot)
+	swapped := len(opLost) > 0 && len(opGot) > 0
+	moved := len(seqLost) > 0 && len(seqGot) > 0
+	// Operators added with new code are expected; an operator swapped for
+	// another (+ became -), moved between statements, or (where money moves)
+	// taken out, is not.
+	if nums == 0 && !swapped && !moved && !(money && len(opLost) > 0) {
+		return
+	}
+	// The same maths moved into a helper of this package is not a change.
+	od, nd := deepBags(oldS, o), deepBags(newS, n)
+	loopsSame := !money || len(loopLost)+len(loopGot) == 0
+	if loopsSame && sameBag(od[0], nd[0]) && sameBag(od[1], nd[1]) && sameBag(od[2], nd[2]) && sameBag(od[3], nd[3]) {
+		return
+	}
 	policy := false
 	for v := range n.Assigns {
 		if _, pkg := newS.Vars[v]; pkg && (policyNameRe.MatchString(v) || newS.Charge(v) != "") {
@@ -590,6 +738,8 @@ func maths(add func(Finding), realm bool, k string, o, n *Func, oldS, newS *Shap
 	}
 	if s := change(opLost, opGot); s != "" {
 		parts = append(parts, "operators "+s)
+	} else if moved {
+		parts = append(parts, "operators moved between statements: "+clip(strings.Join(seqLost, " ")+" became "+strings.Join(seqGot, " ")))
 	}
 	add(Finding{Severity: sev, Rule: RuleMaths, Func: k, File: n.File, Line: n.Line, Approx: approx,
 		Title:  "Numbers or maths changed: " + k,
@@ -692,6 +842,7 @@ func compareFunc(add func(Finding), realm bool, k string, o, n *Func, oldS, newS
 		return
 	}
 	storedWrite(add, k, o, n, newS)
+	handsOutMethods(add, k, o, n, newS)
 	entry := isEntry(n) || n.Crossing
 	sev := Medium
 	if entry {
@@ -718,6 +869,7 @@ func compareFunc(add func(Finding), realm bool, k string, o, n *Func, oldS, newS
 			Detail: fmt.Sprintf("%s used to refuse some callers (%s) and now checks no caller. Every function that relies on it is weaker.", k, clip(strings.Join(list, "; ")))})
 	}
 	chargeChanges(add, k, o, n, newS, entry)
+	roleWrites(add, k, o, n, newS, entry)
 	usesOrigin := func(sh *Shape, f *Func) (yes bool) {
 		if v, ok := sh.memoOrigin[f]; ok {
 			return v
@@ -754,7 +906,7 @@ func money(add func(Finding), k string, o, n *Func, oldS, newS *Shape, approx bo
 		add(Finding{Severity: sev, Rule: RuleNowMovesCoins, Func: k, File: n.File, Line: n.Line, Approx: approx,
 			Title:  "Now moves coins: " + k,
 			Detail: fmt.Sprintf("%s now reaches %s%s and did not move coins before. Check who can trigger it and where the coins go.", k, nc, viaText(via))})
-	} else if h := newlyCalls(o, n, newS); nc != "" && h != "" {
+	} else if h := newlyCalls(o, n, newS); nc != "" && h != "" && deepCoinSites(newS, n) > deepCoinSites(oldS, o) {
 		// Already moved coins, but now through a helper it did not call
 		// before (for example a new skim to the treasury).
 		if hc, _ := reaches(newS, newS.Funcs[h], coinCalls); hc != "" {
@@ -763,10 +915,10 @@ func money(add func(Finding), k string, o, n *Func, oldS, newS *Shape, approx bo
 				Detail: fmt.Sprintf("%s now calls %s, which moves coins (%s), and did not call it before. Check the amount and who receives it.", k, h, hc)})
 		}
 	}
-	if oc != "" && n.CoinSites > o.CoinSites {
+	if od, nd := deepCoinSites(oldS, o), deepCoinSites(newS, n); oc != "" && nd > od && n.CoinSites > o.CoinSites {
 		add(Finding{Severity: sev, Rule: RuleNowMovesCoins, Func: k, File: n.File, Line: n.Line, Approx: approx,
 			Title:  "Pays out in more places: " + k,
-			Detail: fmt.Sprintf("%s moved coins before and now has %d places that move coins instead of %d. Check the new payment: the amount and who receives it.", k, n.CoinSites, o.CoinSites)})
+			Detail: fmt.Sprintf("%s moved coins before and now has %d places that move coins instead of %d. Check the new payment: the amount and who receives it.", k, nd, od)})
 	}
 	ot, _ := reaches(oldS, o, tokenCalls)
 	nt, tvia := reaches(newS, n, tokenCalls)
@@ -818,10 +970,26 @@ func newlyCalls(o, n *Func, sh *Shape) string {
 }
 
 func guards(add func(Finding), k string, o, n *Func, oldS, newS *Shape, approx bool, sev Severity) {
-	og, ng := guardsDeep(oldS, o), guardsDeep(newS, n)
-	// Compare guards with package and field qualifiers dropped, so a moved
-	// constant (RoleGuest -> permissions.RoleGuest) is not a changed check.
-	key := func(g Guard) string { return qualAnyRe.ReplaceAllString(g.Text, "") }
+	og, ng := append([]Guard(nil), guardsDeep(oldS, o)...), guardsDeep(newS, n)
+	// Compare guards with import qualifiers dropped, so a moved constant
+	// (RoleGuest -> permissions.RoleGuest) is not a changed check. Other
+	// qualifiers stay: cfg.lead and p.lead are different variables.
+	qual := aliasQualRe(oldS, newS)
+	key := func(g Guard) string { return qual.ReplaceAllString(g.Text, "") }
+	// Old checks read with renamed variables under their new names.
+	if len(newS.renames) > 0 {
+		var olds []string
+		for o := range newS.renames {
+			olds = append(olds, regexp.QuoteMeta(o))
+		}
+		sort.Strings(olds)
+		ren := regexp.MustCompile(`\b(` + strings.Join(olds, "|") + `)\b`)
+		plain := key
+		key = func(g Guard) string { return plain(g) }
+		for i, g := range og {
+			og[i].Text = ren.ReplaceAllStringFunc(g.Text, func(m string) string { return newS.renames[m] })
+		}
+	}
 	count := func(gs []Guard) map[string]int {
 		m := map[string]int{}
 		for _, g := range gs {
@@ -918,6 +1086,68 @@ func guards(add func(Finding), k string, o, n *Func, oldS, newS *Shape, approx b
 			Title:  title + k,
 			Detail: fmt.Sprintf("`%s` became `%s`. Check the new condition refuses the calls it should (an inverted comparison lets the wrong callers in).", clip(c[0].Text), clip(c[1].Text))})
 	}
+	// A check on the caller that lost its pairing: what replaced it?
+	var gainedLeft []Guard
+	for i, g := range gained {
+		if !used[i] {
+			gainedLeft = append(gainedLeft, g)
+		}
+	}
+	var rest []Guard
+	for _, l := range unpaired {
+		if !l.Identity {
+			rest = append(rest, l)
+			continue
+		}
+		lcond := strings.TrimPrefix(key(l), "if ")
+		narrowed, sameHolder, viaCall, inHelper := "", false, "", false
+		for _, g := range gainedLeft {
+			gk := key(g)
+			if strings.HasPrefix(gk, "if ") && strings.Contains(gk, lcond) && strings.Contains(gk, "&&") {
+				narrowed = g.Text
+			}
+			// A check on the caller inside a read import: holders cannot be
+			// compared across packages, so it is a rewrite, not a removal.
+			if g.Identity && (g.Ext || sharesHolder(l, g, oldS, newS)) {
+				sameHolder = true
+				if !g.Ext && !ownGuard(n, g) {
+					inHelper = true
+				}
+			}
+			if strings.HasPrefix(g.Text, "call ") && g.Identity {
+				viaCall = strings.TrimPrefix(g.Text, "call ")
+			}
+		}
+		switch {
+		case narrowed != "":
+			add(Finding{Severity: sev, Rule: RuleAuthRemoved, Func: k, File: n.File, Line: n.Line, Approx: approx,
+				Title:  "Access check narrowed: " + k,
+				Detail: fmt.Sprintf("`%s` became `%s`: the added condition means the check refuses callers only some of the time. Check when it no longer applies.", clip(l.Text), clip(narrowed))})
+		case sameHolder && inHelper:
+			add(Finding{Severity: Low, Rule: RuleAuthRemoved, Func: k, File: n.File, Line: n.Line, Approx: approx,
+				Title:  "Access check moved into a helper: " + k,
+				Detail: fmt.Sprintf("%s no longer has `%s` itself; a helper it calls checks the same holder. Check the helper is given the real caller.", k, clip(l.Text))})
+		case sameHolder:
+			add(Finding{Severity: Medium, Rule: RuleAuthRemoved, Func: k, File: n.File, Line: n.Line, Approx: approx,
+				Title:  "Access check rewritten: " + k,
+				Detail: fmt.Sprintf("%s no longer has `%s`; a new check on the same holder replaces it. Check it refuses the same callers.", k, clip(l.Text))})
+		case viaCall != "" && !resolvable(newS, viaCall):
+			add(Finding{Severity: Medium, Rule: RuleAuthRemoved, Func: k, File: n.File, Line: n.Line, Approx: approx,
+				Title:  "Access check moved into a call plumb cannot read: " + k,
+				Detail: fmt.Sprintf("%s no longer has `%s` and calls %s instead, which plumb could not read. Read %s and check it refuses the same callers.", k, clip(l.Text), viaCall, viaCall)})
+		default:
+			add(Finding{Severity: sev, Rule: RuleAuthRemoved, Func: k, File: n.File, Line: n.Line, Approx: approx,
+				Title:  "Access check replaced: " + k,
+				Detail: fmt.Sprintf("%s no longer has `%s`, and no new check compares the caller with the same holder. Check who can call it now.", k, clip(l.Text))})
+		}
+	}
+	unpaired = rest
+	unpairedGained = 0
+	for _, g := range gainedLeft {
+		if !g.Identity {
+			unpairedGained++
+		}
+	}
 	if len(unpaired) == 0 {
 		return
 	}
@@ -951,6 +1181,103 @@ func guards(add func(Finding), k string, o, n *Func, oldS, newS *Shape, approx b
 
 var qualAnyRe = regexp.MustCompile(`\b\w+(\(\))?\.`)
 
+// findRenames pairs package variables and constants that disappeared with
+// ones that appeared under another name, with the same type and starting
+// value, one to one: owner -> keeper.
+func findRenames(old, new *Shape) map[string]string {
+	out := map[string]string{}
+	sig := func(v *Value) string { return normCode(v.Type) + "=" + normCode(v.Text) }
+	for _, pair := range []struct{ o, n map[string]*Value }{{old.Vars, new.Vars}, {old.Consts, new.Consts}} {
+		gone := map[string][]string{}
+		for k, v := range pair.o {
+			if _, still := pair.n[k]; !still {
+				gone[sig(v)] = append(gone[sig(v)], k)
+			}
+		}
+		came := map[string][]string{}
+		for k, v := range pair.n {
+			if _, before := pair.o[k]; !before {
+				came[sig(v)] = append(came[sig(v)], k)
+			}
+		}
+		for sg, g := range gone {
+			if c := came[sg]; len(g) == 1 && len(c) == 1 {
+				out[g[0]] = c[0]
+			}
+		}
+	}
+	return out
+}
+
+// sharesHolder reports whether two caller checks compare against the same
+// package variable (owner, members, ...), allowing for a renamed variable.
+func sharesHolder(a, b Guard, oldS, newS *Shape) bool {
+	held := map[string]bool{}
+	for _, id := range a.Idents {
+		_, isVar := oldS.Vars[id]
+		_, isConst := oldS.Consts[id]
+		if isVar || isConst {
+			held[id] = true
+			if r, ok := newS.renames[id]; ok {
+				held[r] = true
+			}
+		}
+	}
+	for _, id := range b.Idents {
+		if held[id] {
+			return true
+		}
+	}
+	// No variable on either side (both compare with a literal or a call):
+	// the same words mean the same holder.
+	return len(held) == 0 && a.Words == b.Words
+}
+
+// ownGuard reports whether g is in fn's own body (not a helper's).
+func ownGuard(fn *Func, g Guard) bool {
+	for _, x := range fn.Guards {
+		if x.Text == g.Text {
+			return true
+		}
+	}
+	return false
+}
+
+// resolvable reports whether plumb can read the function a check calls.
+func resolvable(sh *Shape, name string) bool {
+	if fs := sh.byName()[name]; len(fs) > 0 {
+		return true
+	}
+	for _, e := range sh.Ext {
+		if _, ok := e.Funcs[name]; ok {
+			return true
+		}
+		if len(e.byName()[name]) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// aliasQualRe matches "alias." for the import aliases of both versions.
+func aliasQualRe(a, b *Shape) *regexp.Regexp {
+	seen := map[string]bool{}
+	var names []string
+	for _, sh := range []*Shape{a, b} {
+		for al := range sh.Aliases {
+			if !seen[al] && al != "_" && al != "." {
+				seen[al] = true
+				names = append(names, regexp.QuoteMeta(al))
+			}
+		}
+	}
+	if len(names) == 0 {
+		return regexp.MustCompile(`$^`)
+	}
+	sort.Strings(names)
+	return regexp.MustCompile(`\b(` + strings.Join(names, "|") + `)\.`)
+}
+
 // chargeChanges reports assignments to variables that decide who is in
 // charge (owner, admin, treasury, ...) that are new or set to a new value.
 func chargeChanges(add func(Finding), k string, o, n *Func, sh *Shape, entry bool) {
@@ -967,6 +1294,9 @@ func chargeChanges(add func(Finding), k string, o, n *Func, sh *Shape, entry boo
 			if ov, had := o.SetVals[target]; had && ov == val {
 				continue
 			}
+			if renamedFrom(o, sh, target, val) {
+				continue
+			}
 		}
 		sev := Medium
 		if entry {
@@ -979,6 +1309,67 @@ func chargeChanges(add func(Finding), k string, o, n *Func, sh *Shape, entry boo
 		add(Finding{Severity: sev, Rule: RuleCharge, Func: k, File: n.File, Line: n.Line, Approx: n.Approx,
 			Title:  "Changes who is in charge: " + k,
 			Detail: fmt.Sprintf("%s %s %s = %s. Check who can reach this and who ends up in control.", k, what, target, clip(val))})
+	}
+}
+
+// importName is the name a package is used under (its last element, before
+// a version suffix): gno.land/p/nt/ownable/v0 -> ownable.
+func importName(p string) string {
+	parts := strings.Split(p, "/")
+	last := parts[len(parts)-1]
+	if len(parts) > 1 && len(last) > 1 && last[0] == 'v' && strings.Trim(last[1:], "0123456789") == "" {
+		last = parts[len(parts)-2]
+	}
+	return last
+}
+
+// importStem is the path without a version suffix.
+func importStem(p string) string {
+	parts := strings.Split(p, "/")
+	last := parts[len(parts)-1]
+	if len(parts) > 1 && len(last) > 1 && last[0] == 'v' && strings.Trim(last[1:], "0123456789") == "" {
+		return strings.Join(parts[:len(parts)-1], "/")
+	}
+	return p
+}
+
+// renamedFrom: the old function set a variable that no longer exists to the
+// same value, so this is the same assignment under a new name.
+func renamedFrom(o *Func, sh *Shape, target, val string) bool {
+	for t, v := range o.SetVals {
+		root := t
+		if i := strings.IndexAny(root, ".["); i >= 0 {
+			root = root[:i]
+		}
+		if _, still := sh.Vars[root]; !still && v == val && t != target {
+			return true
+		}
+	}
+	return false
+}
+
+// roleWrites reports a function that newly writes into a map or tree that
+// decides who may act (members[x] = true, staff.Set(x, true)): it hands out
+// a role.
+func roleWrites(add func(Finding), k string, o, n *Func, sh *Shape, entry bool) {
+	if n.Name == "init" {
+		return
+	}
+	for _, v := range sortedKeys(n.Assigns) {
+		val := sh.Vars[v]
+		if val == nil || sh.Charge(v) == "" || !(val.Ref || strings.Contains(val.Text, "NewTree") || strings.Contains(val.Type, "map[") || strings.Contains(val.Type, "Tree")) {
+			continue
+		}
+		if o != nil && o.Assigns[v] {
+			continue
+		}
+		sev := Medium
+		if entry {
+			sev = High
+		}
+		add(Finding{Severity: sev, Rule: RuleCharge, Func: k, File: n.File, Line: n.Line, Approx: n.Approx,
+			Title:  "Now hands out a role: " + k,
+			Detail: fmt.Sprintf("%s now writes into %s, which decides who may act (%s). Check who can call it and whom it adds.", k, v, chargeText(sh, v))})
 	}
 }
 

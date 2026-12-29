@@ -173,7 +173,7 @@ func Set(cur realm, x int) {
 }
 `}, "")
 	// The check moved into the imported package's method.
-	nw := Extract("gno.land/r/x/v", map[string]string{"v.gno": `package v
+	newV := `package v
 import "gno.land/p/x/own"
 var o = own.New(address("g1t8yrk7vkn6u2e8qk4yyf9wq3f7yv3l0hlh0wzx"))
 var n int
@@ -181,13 +181,15 @@ func Set(cur realm, x int) {
 	o.AssertOwned()
 	n = x
 }
-`}, "")
+`
+	nw := Extract("gno.land/r/x/v", map[string]string{"v.gno": newV}, "")
 	// Without the import read, the moved check is still recognised by name
 	// (AssertOwned), so nothing is "gone".
 	if f := findings(old, nw)["PL06 Set"]; f.Severity == High {
 		t.Fatalf("without imports: %+v", f)
 	}
 	// With it read, plumb walks into AssertOwned and sees the comparison.
+	nw = Extract("gno.land/r/x/v", map[string]string{"v.gno": newV}, "")
 	nw.Ext = map[string]*Shape{"gno.land/p/x/own": lib}
 	old.Ext = map[string]*Shape{"gno.land/p/x/own": lib}
 	got := false
