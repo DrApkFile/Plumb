@@ -121,6 +121,11 @@ type Shape struct {
 	// charge: package variables and constants that decide who is in charge or
 	// where money goes, learned from their names and from how they are used.
 	charge map[string]string
+	// settings: package variables and constants that act as a limit, a fee
+	// or a switch, learned from how the code uses them: compared with a
+	// value in a check (amount > maxPerDay), checked on their own as a
+	// switch (if paused), or used in a function that moves funds.
+	settings map[string]string
 
 	// Ext holds imported packages that were read too (path -> shape), so
 	// checks and payments can be followed into them. Nil when not loaded.
@@ -445,6 +450,7 @@ func (sh *Shape) finish() {
 			}
 		}
 	}
+	sh.learnSettings()
 	// A coin named through a constant counts as that coin; one named
 	// through a variable makes the variable a setting.
 	sh.denomVars = map[string]bool{}
@@ -509,6 +515,49 @@ func (sh *Shape) Charge(name string) string {
 		return ""
 	}
 	return sh.charge[name]
+}
+
+// Setting says why a package name acts as a limit, fee or switch, learned
+// from use ("" when it does not).
+func (sh *Shape) Setting(name string) string {
+	if sh == nil {
+		return ""
+	}
+	return sh.settings[name]
+}
+
+var (
+	orderedCmpRe = regexp.MustCompile(`([A-Za-z_][\w.]*)\s*(?:<=|>=|<|>)\s*([A-Za-z_][\w.]*)`)
+	switchCondRe = regexp.MustCompile(`^if !?([A-Za-z_]\w*)$`)
+)
+
+// learnSettings fills sh.settings from the checks and the paying code.
+func (sh *Shape) learnSettings() {
+	sh.settings = map[string]string{}
+	isPkg := func(n string) bool {
+		_, v := sh.Vars[n]
+		_, c := sh.Consts[n]
+		return v || c
+	}
+	for _, k := range sortedKeys(sh.Funcs) {
+		f := sh.Funcs[k]
+		for _, g := range f.Guards {
+			if m := switchCondRe.FindStringSubmatch(g.Text); m != nil && isPkg(m[1]) {
+				if _, had := sh.settings[m[1]]; !had {
+					sh.settings[m[1]] = "a switch checked in " + f.Key
+				}
+			}
+			for _, m := range orderedCmpRe.FindAllStringSubmatch(g.Text, -1) {
+				for _, n := range m[1:] {
+					if isPkg(n) && !goWords[n] {
+						if _, had := sh.settings[n]; !had {
+							sh.settings[n] = "a limit compared in " + f.Key
+						}
+					}
+				}
+			}
+		}
+	}
 }
 
 // isRealmPath: realms live under /r/ (and the chain's /e/ ephemeral paths).
@@ -2049,12 +2098,12 @@ func (sh *Shape) WatchList() []string {
 		if seen[n] || isErrorVar(sh.Vars[n]) {
 			continue
 		}
-		if policyNameRe.MatchString(n) || pauseRe.MatchString(n) {
+		if sh.Setting(n) != "" || policyNameRe.MatchString(n) || pauseRe.MatchString(n) {
 			rest, seen[n] = append(rest, n), true
 		}
 	}
 	for _, n := range sortedKeys(sh.Consts) {
-		if !seen[n] && policyNameRe.MatchString(n) {
+		if !seen[n] && (sh.Setting(n) != "" || policyNameRe.MatchString(n)) {
 			rest = append(rest, n)
 		}
 	}

@@ -41,6 +41,21 @@ type Config struct {
 	MaxCalls int           // generated calls per version
 	Keep     string        // when set, the work folder is kept here (it must be empty or missing)
 	Nonce    string        // set by Run: marks plumb's own files and output
+	// Now and Height: the chain's latest block time and height, when read
+	// from a node (else the machine's clock and an assumed height). Calls are
+	// also tried at these and later times, so a check that depends on the
+	// date or height is seen as the chain will run it.
+	Now    time.Time
+	Height int64
+	// MaxDepth: the most calls made before the one under test (1 to 3).
+	MaxDepth int
+}
+
+// Clock is a time and block height a call is made at.
+type Clock struct {
+	Label  string
+	Unix   int64
+	Height int64
 }
 
 // Version is one side to run.
@@ -97,6 +112,8 @@ type Call struct {
 	// another changed the realm's state (InitOwner twice; Join then Withdraw).
 	// A run whose first calls fail is left out.
 	Pre []Call
+	// Clock: the time and height set before the calls (nil: gno test's own).
+	Clock *Clock
 }
 
 // Lits are values taken from the code's own checks (memo != "migration",
@@ -146,9 +163,16 @@ type Result struct {
 	Old, New  *Side
 	Diffs     []Diff
 	Calls     int
-	Sequences int // calls made right after another call
-	Personas  []Persona
-	Gno       string
+	Sequences int // calls made right after one or more other calls
+	Chains    int // of those, calls made after two or more
+	Clocked   int // calls made at another time and block height
+	Clocks    []Clock
+	// Reshaped: functions whose inputs changed, compared with the old
+	// version's typical call; NotCompared: functions that could not be.
+	Reshaped    []string
+	NotCompared []string
+	Personas    []Persona
+	Gno         string
 }
 
 var (
@@ -546,7 +570,232 @@ func Sequences(old, nw *Side, personas []Persona, max int) []Call {
 			}
 		}
 	}
+	// Prefixes for longer chains: a stranger calls A, then B, both of which
+	// go through alone; the pair is kept only if it goes through in both.
+	for _, a := range fns {
+		oa, na := both(a, "stranger")
+		if oa == nil || na == nil || !(oa.OK && na.OK) {
+			continue
+		}
+		for _, b := range fns {
+			ob, nb := both(b, "stranger")
+			if b == a || ob == nil || nb == nil || !(ob.OK && nb.OK) {
+				continue
+			}
+			if !addSeq(seq(oa, ob)) {
+				return out
+			}
+		}
+	}
 	return out
+}
+
+// Chains extends two-call runs that went through in both versions with one
+// more call: the stranger's first calls, then each call a stranger was
+// refused alone. depth is the number of calls before the one under test.
+func Chains(old, nw *Side, depth, max int) []Call {
+	var refused []*Outcome
+	for _, k := range sortedKeys(old.Outcomes) {
+		o := old.Outcomes[k]
+		if len(o.Call.Pre) > 0 || o.Call.Clock != nil || o.Call.Persona.Name != "stranger" || (o.Call.ArgSet != "typical" && o.Call.ArgSet != "none") {
+			continue
+		}
+		n := nw.Outcomes[k]
+		if n == nil || !o.Ran || !n.Ran || (o.OK && n.OK) {
+			continue
+		}
+		refused = append(refused, o)
+	}
+	var out []Call
+	for _, k := range sortedKeys(old.Outcomes) {
+		o := old.Outcomes[k]
+		n := nw.Outcomes[k]
+		if len(o.Call.Pre) != depth-1 || o.Call.Clock != nil || o.Call.Persona.Name != "stranger" || n == nil || !(o.OK && n.OK) {
+			continue
+		}
+		prefix := append(append([]Call(nil), o.Call.Pre...), stripCall(o.Call))
+		for _, f := range refused {
+			if f.Call.Func == o.Call.Func || inPre(prefix, f.Call.Func) {
+				continue
+			}
+			c := f.Call
+			c.Pre = prefix
+			keys := make([]string, len(prefix))
+			for i, p := range prefix {
+				keys[i] = p.Key
+			}
+			c.Key = "after " + strings.Join(keys, " then ") + " => " + f.Call.Key
+			if max > 0 && len(out) >= max {
+				return out
+			}
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
+func stripCall(c Call) Call {
+	c.Pre = nil
+	c.Clock = nil
+	if i := strings.LastIndex(c.Key, " => "); i >= 0 {
+		c.Key = c.Key[i+len(" => "):]
+	}
+	return c
+}
+
+func inPre(pre []Call, fn string) bool {
+	for _, p := range pre {
+		if p.Func == fn {
+			return true
+		}
+	}
+	return false
+}
+
+var (
+	timeLitRe   = regexp.MustCompile(`\b(1[5-9]\d{8}|[2-3]\d{9})\b`)
+	heightLitRe = regexp.MustCompile(`\b(\d{1,12})\b`)
+)
+
+// Clocks lists the times and heights to try besides gno test's own fixed
+// clock: the chain's now, a week and a year later, and just before and
+// after any Unix time or block height the code's checks compare against.
+func Clocks(cfg Config, shapes ...*analyze.Shape) []Clock {
+	now := cfg.Now
+	if now.IsZero() {
+		now = time.Now()
+	}
+	h := cfg.Height
+	label := ""
+	if h == 0 {
+		h, label = 1000000, " (height assumed)"
+	}
+	const blocksPerDay = 17280 // 5 s blocks
+	out := []Clock{
+		{"now" + label, now.Unix(), h},
+		{"in a week", now.Add(7 * 24 * time.Hour).Unix(), h + 7*blocksPerDay},
+		{"in a year", now.Add(365 * 24 * time.Hour).Unix(), h + 365*blocksPerDay},
+	}
+	times, heights := map[int64]bool{}, map[int64]bool{}
+	for _, sh := range shapes {
+		if sh == nil {
+			continue
+		}
+		for _, f := range sh.Funcs {
+			for _, g := range f.Guards {
+				t := g.Text
+				if regexp.MustCompile(`\b(Now|Unix|Time|Before|After)\b`).MatchString(t) {
+					for _, m := range timeLitRe.FindAllString(t, -1) {
+						if v, err := strconv.ParseInt(m, 10, 64); err == nil {
+							times[v] = true
+						}
+					}
+				}
+				if regexp.MustCompile(`Height`).MatchString(t) {
+					for _, m := range heightLitRe.FindAllString(t, -1) {
+						if v, err := strconv.ParseInt(m, 10, 64); err == nil && v > 1 {
+							heights[v] = true
+						}
+					}
+				}
+			}
+		}
+	}
+	n := 0
+	for _, v := range sortedInts(times) {
+		if n >= 2 {
+			break
+		}
+		d := time.Unix(v, 0).UTC().Format("2006-01-02 15:04")
+		out = append(out, Clock{"just before " + d + " UTC", v - 3600, h}, Clock{"just after " + d + " UTC", v + 3600, h})
+		n++
+	}
+	n = 0
+	for _, v := range sortedInts(heights) {
+		if n >= 2 {
+			break
+		}
+		out = append(out, Clock{fmt.Sprintf("at height %d", v-1), now.Unix(), v - 1}, Clock{fmt.Sprintf("at height %d", v+1), now.Unix(), v + 1})
+		n++
+	}
+	return out
+}
+
+func sortedInts(m map[int64]bool) []int64 {
+	var l []int64
+	for v := range m {
+		l = append(l, v)
+	}
+	sort.Slice(l, func(i, j int) bool { return l[i] < l[j] })
+	return l
+}
+
+// Clocked repeats each function's typical call from every caller at each
+// clock. Only calls both versions ran on gno test's own clock are used.
+func Clocked(old, nw *Side, clocks []Clock, max int) []Call {
+	var out []Call
+	for ci := range clocks {
+		c := clocks[ci]
+		for _, k := range sortedKeys(old.Outcomes) {
+			o := old.Outcomes[k]
+			if len(o.Call.Pre) > 0 || o.Call.Clock != nil || (o.Call.ArgSet != "typical" && o.Call.ArgSet != "none") {
+				continue
+			}
+			if n := nw.Outcomes[k]; n == nil || !o.Ran || !n.Ran {
+				continue
+			}
+			call := o.Call
+			call.Clock = &c
+			call.Key = "at " + c.Label + " | " + o.Call.Key
+			if max > 0 && len(out) >= max {
+				return out
+			}
+			out = append(out, call)
+		}
+	}
+	return out
+}
+
+// reshaped lists functions whose inputs changed between versions, and those
+// that cannot be compared call by call at all.
+func reshaped(old, nw *Side, ov, nv *Version) (re, not []string) {
+	for _, k := range sortedKeys(nv.Shape.Funcs) {
+		nf := nv.Shape.Funcs[k]
+		of := ov.Shape.Funcs[k]
+		if of == nil || of.Sig == nf.Sig || !nf.Exported || !nf.Crossing {
+			continue
+		}
+		matched := false
+		for _, o := range nw.Outcomes {
+			if o.Call.Func == nf.Name && old.Outcomes[o.Call.Key] == nil && fallbackKey(old, o.Call) != "" {
+				matched = true
+				break
+			}
+		}
+		if matched {
+			re = append(re, nf.Name)
+		} else {
+			not = append(not, nf.Name)
+		}
+	}
+	return
+}
+
+// fallbackKey: for a call whose function takes other inputs in the old
+// version, the old version's typical call from the same caller, at the same
+// clock and after the same calls ("" when there is none).
+func fallbackKey(old *Side, c Call) string {
+	i := strings.LastIndexByte(c.Key, '|')
+	if i < 0 {
+		return ""
+	}
+	for _, set := range []string{"typical", "none"} {
+		k := c.Key[:i+1] + set
+		if o := old.Outcomes[k]; o != nil && o.Ran {
+			return k
+		}
+	}
+	return ""
 }
 
 // Run simulates both versions with the same personas and compares them.
@@ -612,23 +861,50 @@ func Run(ctx context.Context, cfg Config, old, nw *Version) (*Result, error) {
 	}
 	// Second round: calls made right after another call, so a check that
 	// depends on state (set once, a member list) is tried after the state
-	// changes. Same list for both versions.
-	if res.Old.Built && res.New.Built && ctx.Err() == nil {
-		if seqs := Sequences(res.Old, res.New, personas, cfg.MaxCalls/3); len(seqs) > 0 {
-			for _, v := range []*Version{old, nw} {
-				side := runVersion(ctx, cfg, filepath.Join(work, v.Label+"-seq"), v, seqs)
-				dst := res.Old
-				if v == nw {
-					dst = res.New
-				}
-				for k, o := range side.Outcomes {
-					dst.Outcomes[k] = o
-				}
+	// changes, and the typical calls again at other times and heights. Same
+	// list for both versions.
+	runMore := func(name string, calls []Call) {
+		for _, v := range []*Version{old, nw} {
+			side := runVersion(ctx, cfg, filepath.Join(work, v.Label+"-"+name), v, calls)
+			dst := res.Old
+			if v == nw {
+				dst = res.New
 			}
-			res.Calls += 2 * len(seqs)
-			res.Sequences = len(seqs)
+			for k, o := range side.Outcomes {
+				dst.Outcomes[k] = o
+			}
+		}
+		res.Calls += 2 * len(calls)
+	}
+	if cfg.MaxDepth == 0 {
+		cfg.MaxDepth = 3
+	}
+	if res.Old.Built && res.New.Built && ctx.Err() == nil {
+		res.Clocks = Clocks(cfg, old.Shape, nw.Shape)
+		var seqs []Call
+		if cfg.MaxDepth > 1 {
+			seqs = Sequences(res.Old, res.New, personas, cfg.MaxCalls/3)
+		}
+		timed := Clocked(res.Old, res.New, res.Clocks, cfg.MaxCalls/3)
+		round := append(append([]Call(nil), seqs...), timed...)
+		if len(round) > 0 {
+			runMore("round2", round)
+			res.Sequences, res.Clocked = len(seqs), len(timed)
+		}
+		// Third round: longer chains, built from two-call runs that went
+		// through in both versions.
+		// MaxDepth counts the call under test: 3 means up to two calls before it.
+		for depth := 2; depth < cfg.MaxDepth && ctx.Err() == nil; depth++ {
+			chains := Chains(res.Old, res.New, depth, cfg.MaxCalls/4)
+			if len(chains) == 0 {
+				break
+			}
+			runMore(fmt.Sprintf("chain%d", depth), chains)
+			res.Sequences += len(chains)
+			res.Chains += len(chains)
 		}
 	}
+	res.Reshaped, res.NotCompared = reshaped(res.Old, res.New, old, nw)
 	res.Diffs = Compare(res.Old, res.New, old, nw)
 	return res, nil
 }
@@ -1035,7 +1311,11 @@ func filetest(id, nonce, pkgPath, realmAddr string, coins int64, c Call, st styl
 		// import only has to build.
 		alias = "_"
 	}
-	fmt.Fprintf(&b, "// PKGPATH: gno.land/r/plumb/sim/%s\n// MAXALLOC: %d\n\npackage %s\n\nimport (\n\t\"chain\"\n\t\"chain/banker\"\n\t\"testing\"\n\n\t%s %q\n)\n\n", pkg, MaxAlloc, pkg, alias, pkgPath)
+	timeImport := ""
+	if c.Clock != nil && !probe {
+		timeImport = "\t\"time\"\n"
+	}
+	fmt.Fprintf(&b, "// PKGPATH: gno.land/r/plumb/sim/%s\n// MAXALLOC: %d\n\npackage %s\n\nimport (\n\t\"chain\"\n\t\"chain/banker\"\n\t\"testing\"\n%s\n\t%s %q\n)\n\n", pkg, MaxAlloc, pkg, timeImport, alias, pkgPath)
 	fmt.Fprintf(&b, "func coins(a address) string { return %s }\n\n", fmt.Sprintf(st.coins, "a"))
 	if c.Persona.Realm != "" && !probe {
 		fmt.Fprintf(&b, "func viaRealm(cur realm) {\n\ttarget.%s(%s)\n}\n\n", c.Func, strings.Join(append([]string{fwdCross(st)}, c.Args...), ", "))
@@ -1051,6 +1331,9 @@ func filetest(id, nonce, pkgPath, realmAddr string, coins int64, c Call, st styl
 		return b.String()
 	}
 	fmt.Fprintf(&b, "\ttesting.IssueCoins(plumbRealm, chain.Coins{{\"ugnot\", %d}})\n", coins)
+	if c.Clock != nil {
+		fmt.Fprintf(&b, "\tplumbCtx := testing.GetContext()\n\tplumbCtx.Time = time.Unix(%d, 0)\n\tplumbCtx.Height = %d\n\tplumbCtx.CurrentRealm = testing.NewUserRealm(plumbCtx.OriginCaller)\n\ttesting.SetContext(plumbCtx)\n", c.Clock.Unix, c.Clock.Height)
+	}
 	for i, p := range c.Pre {
 		if p.Persona.Realm != "" {
 			continue

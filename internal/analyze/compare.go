@@ -113,6 +113,16 @@ func writesCharge(sh *Shape, fn *Func) string {
 	return ""
 }
 
+// writesSetting: a limit, fee or switch (learned from use) that fn sets.
+func writesSetting(sh *Shape, fn *Func) string {
+	for _, v := range sortedKeys(fn.Assigns) {
+		if _, pkg := sh.Vars[v]; pkg && sh.Setting(v) != "" {
+			return v
+		}
+	}
+	return ""
+}
+
 func anyCall(fn *Func, names []string) string {
 	for _, n := range names {
 		if fn.Calls[n] {
@@ -131,6 +141,13 @@ func anyCall(fn *Func, names []string) string {
 // ownable.New(...)). It does not follow calls through a field (a.b.M()).
 // Each function is visited once, at its shallowest depth, so the result does
 // not depend on map order. in is the package the visited function is from.
+// maxWalkDepth and maxWalkVisits bound the walk: calls up to seven levels
+// down, across imported packages too, and at most 3,000 functions.
+const (
+	maxWalkDepth  = 6
+	maxWalkVisits = 3000
+)
+
 func walk(sh *Shape, fn *Func, visit func(f *Func, depth int, in *Shape)) {
 	if fn == nil {
 		return
@@ -141,10 +158,14 @@ func walk(sh *Shape, fn *Func, visit func(f *Func, depth int, in *Shape)) {
 	}
 	seen := map[*Func]bool{fn: true}
 	level := []item{{fn, sh}}
-	for depth := 0; depth <= 4 && len(level) > 0; depth++ {
+	visits := 0
+	for depth := 0; depth <= maxWalkDepth && len(level) > 0; depth++ {
 		var next []item
 		for _, it := range level {
 			f, in := it.f, it.in
+			if visits++; visits > maxWalkVisits {
+				return // a huge call graph: stop rather than run for ever
+			}
 			visit(f, depth, in)
 			if in == nil {
 				continue
@@ -167,11 +188,11 @@ func walk(sh *Shape, fn *Func, visit func(f *Func, depth int, in *Shape)) {
 					}
 				}
 			}
-			if in != sh || sh.Ext == nil {
-				continue // imports of imports are not read
+			if in.Ext == nil {
+				continue // this package's imports were not read
 			}
 			for _, c := range sortedKeys(f.PkgCalls) {
-				ext := sh.Ext[f.PkgCalls[c]]
+				ext := in.Ext[f.PkgCalls[c]]
 				if ext == nil {
 					continue
 				}
@@ -181,7 +202,7 @@ func walk(sh *Shape, fn *Func, visit func(f *Func, depth int, in *Shape)) {
 			}
 			for _, rc := range sortedKeys(f.RecvCalls) {
 				dot := strings.IndexByte(rc, '.')
-				ext := sh.extOfVar(rc[:dot])
+				ext := in.extOfVar(rc[:dot])
 				if ext == nil {
 					continue
 				}
@@ -458,7 +479,7 @@ func Compare(old, new *Shape) []Finding {
 			continue // unchanged, or a value plumb cannot read (iota)
 		}
 		sev := Low
-		if policyNameRe.MatchString(k) || chargeWhy(old, new, k) != "" || usedByPayer(new, k) || usedByPayer(old, k) {
+		if policyNameRe.MatchString(k) || chargeWhy(old, new, k) != "" || usedByPayer(new, k) || usedByPayer(old, k) || new.Setting(k) != "" || old.Setting(k) != "" {
 			sev = Medium
 		}
 		if w := chargeWhy(old, new, k); w != "" && w != "name" && realm {
@@ -472,7 +493,7 @@ func Compare(old, new *Shape) []Finding {
 	for _, k := range sortedKeys(new.Vars) {
 		o, n := old.Vars[k], new.Vars[k]
 		why := chargeWhy(old, new, k)
-		setting := policyNameRe.MatchString(k) || why != "" || new.DenomVar(k) || old.DenomVar(k) || usedByPayer(new, k)
+		setting := policyNameRe.MatchString(k) || why != "" || new.DenomVar(k) || old.DenomVar(k) || usedByPayer(new, k) || new.Setting(k) != "" || old.Setting(k) != ""
 		if o != nil && normCode(o.Text) != normCode(n.Text) && n.Text != "" && setting && (isLiteralish(o.Text) || isLiteralish(n.Text)) {
 			sev := Medium
 			if why != "" && realm {
@@ -533,8 +554,14 @@ func newFunction(add func(Finding), realm bool, k string, n *Func, sh *Shape) {
 			sev, why = High, why+" It moves tokens ("+c+viaText(via)+")."
 		} else if v := writesCharge(sh, n); v != "" {
 			sev, why = High, why+" It changes "+v+", which decides who is in charge ("+chargeText(sh, v)+")."
+		} else if v := writesSetting(sh, n); v != "" {
+			// Learned from use: a limit, fee or switch other code checks.
+			sev, why = Medium, why+" It changes "+v+", "+sh.Setting(v)+"."
+			if len(guardsDeep(sh, n)) == 0 && n.Crossing {
+				sev = High
+			}
 		} else if isAdminName(n.Name) {
-			sev, why = High, why+" Its name suggests an admin or money action."
+			sev, why = High, why+" Its name suggests an admin or money action (by its name only: plumb saw no payment or change of who is in charge)."
 		}
 		if len(guardsDeep(sh, n)) == 0 && n.Crossing && sev >= Medium {
 			why += " It has no check on who may call it."

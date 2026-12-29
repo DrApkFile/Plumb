@@ -19,6 +19,11 @@ type SimSection struct {
 	Error    string   `json:"error,omitempty"`
 	Calls    int      `json:"calls"`
 	Seqs     int      `json:"calls_after_another,omitempty"`
+	Chains   int      `json:"calls_after_two_or_more,omitempty"`
+	Clocked  int      `json:"calls_at_other_times,omitempty"`
+	Clocks   []string `json:"clocks,omitempty"`
+	Reshaped []string `json:"inputs_changed,omitempty"`
+	NotComp  []string `json:"not_compared,omitempty"`
 	Personas []string `json:"callers"`
 	Old      *SimSide `json:"old,omitempty"`
 	New      *SimSide `json:"new,omitempty"`
@@ -172,6 +177,12 @@ func fill(sec *SimSection, res *sim.Result) {
 	sec.Ran = true
 	sec.Calls = res.Calls
 	sec.Seqs = res.Sequences
+	sec.Chains = res.Chains
+	sec.Clocked = res.Clocked
+	for _, c := range res.Clocks {
+		sec.Clocks = append(sec.Clocks, c.Label)
+	}
+	sec.Reshaped, sec.NotComp = res.Reshaped, res.NotCompared
 	for _, p := range res.Personas {
 		sec.Personas = append(sec.Personas, p.Name+": "+p.Detail)
 	}
@@ -207,11 +218,31 @@ func simLines(sec *SimSection) []string {
 		return []string{"Simulation not run: " + sec.Error}
 	}
 	var l []string
-	seqNote := ""
+	var notes []string
 	if sec.Seqs > 0 {
-		seqNote = fmt.Sprintf(" (%d of them made right after another call)", sec.Seqs)
+		n := fmt.Sprintf("%d right after other calls", sec.Seqs)
+		if sec.Chains > 0 {
+			n += fmt.Sprintf(" (%d after two or more)", sec.Chains)
+		}
+		notes = append(notes, n)
+	}
+	if sec.Clocked > 0 {
+		notes = append(notes, fmt.Sprintf("%d at other times and block heights", sec.Clocked))
+	}
+	seqNote := ""
+	if len(notes) > 0 {
+		seqNote = " (" + strings.Join(notes, "; ") + ")"
 	}
 	l = append(l, fmt.Sprintf("%d generated calls per version%s, run with gno test in a throwaway folder; nothing signed or sent.", sec.Calls/2, seqNote))
+	if len(sec.Clocks) > 0 {
+		l = append(l, "Times tried: gno test's own clock, "+strings.Join(sec.Clocks, ", ")+".")
+	}
+	if len(sec.Reshaped) > 0 {
+		l = append(l, "Inputs changed, compared with the old version's typical call: "+strings.Join(sec.Reshaped, ", ")+".")
+	}
+	if len(sec.NotComp) > 0 {
+		l = append(l, "Inputs changed and not compared call by call: "+strings.Join(sec.NotComp, ", ")+".")
+	}
 	for _, s := range []struct {
 		tag  string
 		side *SimSide

@@ -1,12 +1,18 @@
 package source
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"net/http"
 	"regexp"
+	"strconv"
 	"strings"
+	"time"
 )
 
 // RealmAddress returns the address that holds a realm's coins: the first 20
@@ -125,4 +131,51 @@ func Bech32(hrp string, data []byte) string {
 		sb.WriteByte(bech32Chars[(pm>>uint(5*(5-i)))&31])
 	}
 	return sb.String()
+}
+
+// Status returns the node's latest block height and time, from the
+// read-only "status" call.
+func (c *Client) Status(ctx context.Context) (int64, time.Time, error) {
+	body := []byte(`{"jsonrpc":"2.0","id":"plumb","method":"status","params":{}}`)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.Remote, bytes.NewReader(body))
+	if err != nil {
+		return 0, time.Time{}, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	hc := c.HTTP
+	if hc == nil {
+		hc = &http.Client{Timeout: 30 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	}
+	res, err := hc.Do(req)
+	if err != nil {
+		return 0, time.Time{}, err
+	}
+	defer res.Body.Close()
+	raw, err := io.ReadAll(io.LimitReader(res.Body, 1<<20))
+	if err != nil {
+		return 0, time.Time{}, err
+	}
+	if res.StatusCode != http.StatusOK {
+		return 0, time.Time{}, fmt.Errorf("%s answered HTTP %d", c.Remote, res.StatusCode)
+	}
+	var out struct {
+		Result struct {
+			SyncInfo struct {
+				Height string `json:"latest_block_height"`
+				Time   string `json:"latest_block_time"`
+			} `json:"sync_info"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return 0, time.Time{}, err
+	}
+	h, err := strconv.ParseInt(out.Result.SyncInfo.Height, 10, 64)
+	if err != nil {
+		return 0, time.Time{}, fmt.Errorf("odd height from %s", c.Remote)
+	}
+	t, err := time.Parse(time.RFC3339Nano, out.Result.SyncInfo.Time)
+	if err != nil {
+		return 0, time.Time{}, fmt.Errorf("odd time from %s", c.Remote)
+	}
+	return h, t, nil
 }

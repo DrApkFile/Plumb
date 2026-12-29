@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/DrApkFile/plumb/internal/analyze"
 	"github.com/DrApkFile/plumb/internal/source"
@@ -262,11 +263,51 @@ func TestSequences(t *testing.T) {
 		"after Init|deployer|typical => Init|stranger|typical",
 		"after Init|stranger|typical => Draw|stranger|typical",
 		"after Join|stranger|typical => Draw|stranger|typical",
+		"after Init|stranger|typical => Join|stranger|typical",
+		"after Join|stranger|typical => Init|stranger|typical",
 	}
 	if strings.Join(keys, "\n") != strings.Join(want, "\n") {
 		t.Fatalf("sequences:\n%s", strings.Join(keys, "\n"))
 	}
 	if !strings.Contains(FiletestForTest(seqs[3]), "target.Join(") {
 		t.Fatal("first call not written")
+	}
+}
+
+func TestChainsAndClocks(t *testing.T) {
+	mk := func(key, fn string, pre []Call, ok bool) *Outcome {
+		return &Outcome{Call: Call{Key: key, Func: fn, Persona: Persona{Name: "stranger"}, ArgSet: "typical", Pre: pre}, Ran: true, OK: ok}
+	}
+	side := func(os ...*Outcome) *Side {
+		s := &Side{Built: true, Outcomes: map[string]*Outcome{}}
+		for _, o := range os {
+			s.Outcomes[o.Call.Key] = o
+		}
+		return s
+	}
+	a := Call{Key: "A|stranger|typical", Func: "A", Persona: Persona{Name: "stranger"}, ArgSet: "typical"}
+	both := []*Outcome{
+		mk("A|stranger|typical", "A", nil, true),
+		mk("B|stranger|typical", "B", nil, true),
+		mk("F|stranger|typical", "F", nil, false),
+		mk("after A|stranger|typical => B|stranger|typical", "B", []Call{a}, true),
+	}
+	old, nw := side(both...), side(both...)
+	ch := Chains(old, nw, 2, 0)
+	if len(ch) != 1 || ch[0].Key != "after A|stranger|typical then B|stranger|typical => F|stranger|typical" || len(ch[0].Pre) != 2 {
+		t.Fatalf("chains: %+v", ch)
+	}
+	sh := analyze.Extract("gno.land/r/x/y", map[string]string{"y.gno": "package y\nimport \"time\"\nvar owner address\nfunc Spend(cur realm) {\n\tif time.Now().Unix() < 1767225600 {\n\t\tif cur.Previous().Address() != owner {\n\t\t\tpanic(\"no\")\n\t\t}\n\t}\n}\n"}, "")
+	cl := Clocks(Config{Now: time.Unix(1700000000, 0), Height: 100}, sh)
+	var labels []string
+	for _, c := range cl {
+		labels = append(labels, c.Label)
+	}
+	if len(cl) != 5 || !strings.Contains(strings.Join(labels, ";"), "just after 2026-01-01 00:00 UTC") {
+		t.Fatalf("clocks: %v", labels)
+	}
+	tc := Clocked(old, nw, cl[:1], 0)
+	if len(tc) != 3 || tc[0].Clock == nil || !strings.Contains(FiletestForTest(tc[0]), "plumbCtx.Time = time.Unix(1700000000, 0)") {
+		t.Fatalf("clocked: %+v", tc)
 	}
 }

@@ -25,11 +25,14 @@ type Side struct {
 	Creator string `json:"creator,omitempty"` // deployer, from the chain's gnomod.toml
 	Node    string `json:"node,omitempty"`    // node it was read from, for on-chain packages
 	Height  int64  `json:"height,omitempty"`  // block height asked for (0 = latest)
+	// CheckedWith: other nodes the code and values were compared with.
+	CheckedWith []string `json:"checked_with,omitempty"`
 	// Imports: packages this version imports (standard library left out),
 	// and which of them were read so checks and payments could be followed.
 	Imports     int      `json:"imports"`
 	ImportsRead int      `json:"imports_read"`
 	NotRead     []string `json:"imports_not_read,omitempty"`
+	DepsRead    int      `json:"packages_read,omitempty"` // imports of imports included
 	// Live state read from the node (on-chain versions only).
 	RealmAddress string       `json:"realm_address,omitempty"`
 	Balance      string       `json:"balance,omitempty"`
@@ -84,6 +87,9 @@ type Options struct {
 	// State, when set, reads current values and the realm's balance for
 	// on-chain versions with read-only queries.
 	State *source.Client
+	// Check: other nodes to read the same on-chain packages and values from;
+	// a difference is reported (PL22), since one node can lie.
+	Check []*source.Client
 }
 
 // hiddenRe finds characters that change how source text looks without
@@ -173,6 +179,8 @@ func Build(oldP, newP *source.Package, opt Options) *Result {
 	readState(opt, newP, newS, &r.New)
 	r.Findings = analyze.Compare(oldS, newS)
 	r.Findings = append(r.Findings, stateFindings(r, oldS, newS)...)
+	r.Findings = append(r.Findings, crossCheck(opt, oldP, &r.Old)...)
+	r.Findings = append(r.Findings, crossCheck(opt, newP, &r.New)...)
 
 	// A new version published by a different address than the old one.
 	if r.Old.Creator != "" && r.New.Creator != "" && r.Old.Creator != r.New.Creator {
@@ -322,7 +330,7 @@ func fileSummary(r *Result) (added, removed, changed, tests int) {
 }
 
 // disclaimer is printed with every result, clean or not.
-const disclaimer = "Each line is a place to read, not a verdict. plumb compares code against 21 known patterns (and, with -simulate, a small set of calls); a clean result means none of them changed, not that the new version is safe. Read the diff."
+const disclaimer = "Each line is a place to read, not a verdict. plumb compares code against 22 known patterns (and, with -simulate, a small set of calls); a clean result means none of them changed, not that the new version is safe. Read the diff."
 
 func countLine(r *Result) string {
 	if len(r.Findings) == 0 {
@@ -406,20 +414,56 @@ func readImports(opt Options, p *source.Package, sh *analyze.Shape, side *Side, 
 	if p.Remote {
 		trees = nil // an on-chain version reads its imports from the node
 	}
-	sh.Ext = map[string]*analyze.Shape{}
-	for i, ip := range paths {
-		if i >= source.MaxDeps {
-			side.NotRead = append(side.NotRead, paths[i:]...)
-			break
+	// Imports of imports are read too, up to source.MaxDepDepth levels and
+	// source.MaxDeps packages in all, each package once.
+	cache := map[string]*analyze.Shape{}
+	loads := 0
+	var load func(sh *analyze.Shape, depth int, top bool)
+	load = func(sh *analyze.Shape, depth int, top bool) {
+		sh.Ext = map[string]*analyze.Shape{}
+		for _, ip := range sortedImports(sh) {
+			if source.IsStdlib(ip) {
+				continue
+			}
+			if e, ok := cache[ip]; ok {
+				if e != nil {
+					sh.Ext[ip] = e
+					if top {
+						side.ImportsRead++
+					}
+				} else if top {
+					side.NotRead = append(side.NotRead, ip)
+				}
+				continue
+			}
+			if loads >= source.MaxDeps || ctx.Err() != nil {
+				if top {
+					side.NotRead = append(side.NotRead, ip)
+				}
+				continue
+			}
+			loads++
+			dp, err := opt.Deps.Load(ctx, ip, trees)
+			if err != nil {
+				cache[ip] = nil
+				if top {
+					side.NotRead = append(side.NotRead, ip)
+				}
+				continue
+			}
+			e := analyze.Extract(ip, dp.Files, source.GnoVersion(modOf(dp)))
+			cache[ip] = e
+			sh.Ext[ip] = e
+			if top {
+				side.ImportsRead++
+			}
+			if depth+1 < source.MaxDepDepth {
+				load(e, depth+1, false)
+			}
 		}
-		dp, err := opt.Deps.Load(ctx, ip, trees)
-		if err != nil {
-			side.NotRead = append(side.NotRead, ip)
-			continue
-		}
-		sh.Ext[ip] = analyze.Extract(ip, dp.Files, source.GnoVersion(modOf(dp)))
-		side.ImportsRead++
 	}
+	load(sh, 0, true)
+	side.DepsRead = loads
 }
 
 // readState reads, for an on-chain realm, its balance and the current values
@@ -573,6 +617,9 @@ func Text(w io.Writer, r *Result, color, summaryOnly bool) {
 	if r.Old.Creator != "" || r.New.Creator != "" {
 		fmt.Fprintf(w, "Deployed by: %s → %s\n", orDash(r.Old.Creator), orDash(r.New.Creator))
 	}
+	if c := checkedLine(r); c != "" {
+		fmt.Fprintf(w, "%s\n", Safe(c))
+	}
 	fmt.Fprintf(w, "Files: %d → %d (%d added, %d removed, %d changed", r.Old.Files, r.New.Files, a, rm, ch)
 	if tests > 0 {
 		fmt.Fprintf(w, "; %s", plural(tests, "test file"))
@@ -689,6 +736,9 @@ func Markdown(w io.Writer, r *Result, summaryOnly bool) {
 	if r.Old.Creator != "" || r.New.Creator != "" {
 		fmt.Fprintf(w, "Deployed by: %s → %s\n\n", mdCell(orDash(r.Old.Creator)), mdCell(orDash(r.New.Creator)))
 	}
+	if c := checkedLine(r); c != "" {
+		fmt.Fprintf(w, "%s\n\n", mdCell(c))
+	}
 	fmt.Fprintf(w, "%d → %d files: %d added, %d removed, %d changed. **What to read first:** %s.\n\n", r.Old.Files, r.New.Files, a, rm, ch, countLine(r))
 	if len(r.Findings) > 0 {
 		fmt.Fprintln(w, "| Level | Change | Where | Why it matters |")
@@ -756,4 +806,104 @@ func JSON(w io.Writer, r *Result, summaryOnly bool) error {
 	enc := json.NewEncoder(w)
 	enc.SetIndent("", "  ")
 	return enc.Encode(out)
+}
+
+// crossCheck reads an on-chain version again from each other node and
+// compares its files and the values plumb showed. Code that differs means at
+// least one node is not telling the truth; values can also differ because
+// the nodes are a few blocks apart, so those are a lesser finding.
+func crossCheck(opt Options, p *source.Package, side *Side) []analyze.Finding {
+	if len(opt.Check) == 0 || !p.Remote || p.Path == "" {
+		return nil
+	}
+	ctx := opt.DepsCtx
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	var out []analyze.Finding
+	for _, c := range opt.Check {
+		side.CheckedWith = append(side.CheckedWith, c.Remote)
+		other, err := c.LoadRemote(ctx, p.Path)
+		if err != nil {
+			out = append(out, analyze.Finding{Severity: analyze.Medium, Level: "medium", Rule: "PL22",
+				Title:  "Second node could not confirm the code: " + p.Path,
+				Detail: fmt.Sprintf("%s could not be read from %s (%s), so the code shown is only what %s returned.", p.Path, c.Remote, firstLineOf(err.Error()), opt.Node)})
+			continue
+		}
+		var diff []string
+		for _, n := range sortedFileNames(p.Files, other.Files) {
+			if p.Files[n] != other.Files[n] {
+				diff = append(diff, n)
+			}
+		}
+		if len(diff) > 0 {
+			out = append(out, analyze.Finding{Severity: analyze.High, Level: "high", Rule: "PL22",
+				Title:  "Nodes disagree about the code: " + p.Path,
+				Detail: fmt.Sprintf("%s and %s returned different files for %s (%s). At least one of them is not telling the truth; do not rely on this review until you know which.", opt.Node, c.Remote, p.Path, strings.Join(clipNames(diff, 5), ", "))})
+		}
+		for _, v := range side.State {
+			if v.Error != "" || v.Value == "" {
+				continue
+			}
+			ov, err := c.ReadVar(ctx, p.Path, v.Name)
+			if err != nil || ov == v.Value {
+				continue
+			}
+			sev, lvl := analyze.Low, "low"
+			if strings.HasPrefix(v.Why, "in charge") {
+				sev, lvl = analyze.Medium, "medium"
+			}
+			out = append(out, analyze.Finding{Severity: sev, Level: lvl, Rule: "PL22",
+				Title:  "Nodes give different values: " + p.Path + "." + v.Name,
+				Detail: fmt.Sprintf("%s says %s and %s says %s. The nodes may be a few blocks apart; if they still differ when read again, one is not telling the truth.", opt.Node, clipValue(v.Value), c.Remote, clipValue(ov))})
+		}
+	}
+	return out
+}
+
+func sortedFileNames(a, b map[string]string) []string {
+	seen := map[string]bool{}
+	var out []string
+	for _, m := range []map[string]string{a, b} {
+		for n := range m {
+			if !seen[n] {
+				seen[n] = true
+				out = append(out, n)
+			}
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+func clipNames(l []string, n int) []string {
+	if len(l) > n {
+		return append(l[:n:n], fmt.Sprintf("and %d more", len(l)-n))
+	}
+	return l
+}
+
+func clipValue(s string) string {
+	if len(s) > 120 {
+		return s[:117] + "..."
+	}
+	return s
+}
+
+// checkedLine says which other nodes were asked, and whether they agreed.
+func checkedLine(r *Result) string {
+	nodes := r.Old.CheckedWith
+	if len(nodes) == 0 {
+		nodes = r.New.CheckedWith
+	}
+	if len(nodes) == 0 {
+		return ""
+	}
+	agree := "they agree on the code"
+	for _, f := range r.Findings {
+		if f.Rule == "PL22" && f.Severity >= analyze.Medium {
+			agree = "see PL22 below"
+		}
+	}
+	return "Also read from: " + strings.Join(nodes, ", ") + " (" + agree + ")"
 }

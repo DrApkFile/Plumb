@@ -205,3 +205,65 @@ func Set(cur realm, x int) {
 		t.Fatalf("with imports: %+v", f)
 	}
 }
+
+// A payment two packages away: the realm calls p/a.Pay, which calls
+// p/b.Send, which pays. With both read, the new path to coins is seen.
+func TestFollowTwoPackagesDeep(t *testing.T) {
+	b := Extract("gno.land/p/x/b", map[string]string{"b.gno": `package b
+import "chain/banker"
+func Send(r realm, to address, n int64) {
+	banker.NewBanker(banker.BankerTypeRealmSend, r).SendCoins(r.Address(), to, nil)
+}
+`}, "")
+	a := Extract("gno.land/p/x/a", map[string]string{"a.gno": `package a
+import "gno.land/p/x/b"
+func Pay(r realm, to address, n int64) { b.Send(r, to, n) }
+func Note(s string) string { return s }
+`}, "")
+	a.Ext = map[string]*Shape{"gno.land/p/x/b": b}
+	src := func(call string) string {
+		return "package v\nimport \"gno.land/p/x/a\"\nfunc Do(cur realm, to address) {\n\t" + call + "\n}\n"
+	}
+	old := Extract("gno.land/r/x/v", map[string]string{"v.gno": src(`_ = a.Note("hi")`)}, "")
+	nw := Extract("gno.land/r/x/v", map[string]string{"v.gno": src(`a.Pay(cur, to, 5)`)}, "")
+	old.Ext = map[string]*Shape{"gno.land/p/x/a": a}
+	nw.Ext = map[string]*Shape{"gno.land/p/x/a": a}
+	f := findings(old, nw)["PL05 Do"]
+	if f.Severity != High || !strings.Contains(f.Detail, "Send") {
+		t.Fatalf("two packages deep: %+v", f)
+	}
+}
+
+// A limit with a name no rule knows (q) is learned from its use in a check.
+func TestSettingLearnedFromUse(t *testing.T) {
+	base := `package v
+var q int64 = 100
+var stop bool
+func Take(cur realm, amount int64) {
+	if stop {
+		panic("stopped")
+	}
+	if amount > q {
+		panic("too much")
+	}
+}
+`
+	old := Extract("gno.land/r/x/v", map[string]string{"v.gno": base}, "")
+	nw := Extract("gno.land/r/x/v", map[string]string{"v.gno": strings.Replace(base, "q int64 = 100", "q int64 = 100000", 1) + "func Tune(cur realm, v int64) { q = v }\n"}, "")
+	if nw.Setting("q") == "" || nw.Setting("stop") == "" {
+		t.Fatalf("settings not learned: q=%q stop=%q", nw.Setting("q"), nw.Setting("stop"))
+	}
+	fs := findings(old, nw)
+	if f := fs["PL01 Tune"]; f.Severity != High || !strings.Contains(f.Detail, "a limit compared in Take") {
+		t.Fatalf("Tune: %+v", f)
+	}
+	found := false
+	for _, f := range Compare(old, nw) {
+		if f.Rule == RuleConstChanged && strings.Contains(f.Title, "q") && f.Severity == Medium {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatal("changed starting value of q not flagged")
+	}
+}

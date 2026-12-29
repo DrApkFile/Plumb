@@ -422,8 +422,12 @@ func (c *Client) Load(ctx context.Context, arg, domain string) (*Package, error)
 	return c.LoadRemote(ctx, pp)
 }
 
-// MaxDeps caps how many imported packages are read for one package.
-const MaxDeps = 40
+// MaxDeps caps how many imported packages are read for one package, imports
+// of imports included; MaxDepDepth caps how many levels down.
+const (
+	MaxDeps     = 80
+	MaxDepDepth = 3
+)
 
 // importPathRe: what a package path may look like before plumb reads it from
 // disk or a node. It keeps "..", backslashes and odd characters out, since an

@@ -48,21 +48,35 @@ func Compare(old, nw *Side, ov, nv *Version) []Diff {
 			continue
 		}
 		who := describe(n.Call)
+		fallback := false
 		if !both {
 			// A function only the new version has: what can a stranger do?
-			if _, inOld := ov.Shape.Funcs[n.Call.Func]; inOld {
-				continue // signature changed; calls are not comparable
-			}
-			if n.OK && outsider(n.Call.Persona) {
-				before, _ := ugnot(fmt.Sprintf("%dugnot", startCoins(nv)))
-				after, ok := ugnot(n.RealmAfter)
-				if ok && after < before {
-					add(n.Call.Func, "new-pays", analyze.High, fmt.Sprintf("%s: the realm went from %d to %d ugnot", who, before, after))
-				} else {
-					add(n.Call.Func, "new-open", analyze.Medium, who+": it went through")
+			if of, inOld := ov.Shape.Funcs[n.Call.Func]; inOld {
+				nf := nv.Shape.Funcs[n.Call.Func]
+				if nf == nil || of.Sig == nf.Sig {
+					continue
 				}
+				// Its inputs changed: compare with the old version's typical
+				// call from the same caller (the new input's value is made up).
+				fk := fallbackKey(old, n.Call)
+				if fk == "" {
+					continue
+				}
+				o, both = old.Outcomes[fk], true
+				fallback = true
+				who += " (the old version takes other inputs; compared with its typical call)"
+			} else {
+				if n.OK && outsider(n.Call.Persona) && len(n.Call.Pre) == 0 && n.Call.Clock == nil {
+					before, _ := ugnot(fmt.Sprintf("%dugnot", startCoins(nv)))
+					after, ok := ugnot(n.RealmAfter)
+					if ok && after < before {
+						add(n.Call.Func, "new-pays", analyze.High, fmt.Sprintf("%s: the realm went from %d to %d ugnot", who, before, after))
+					} else {
+						add(n.Call.Func, "new-open", analyze.Medium, who+": it went through")
+					}
+				}
+				continue
 			}
-			continue
 		}
 		if !o.Ran {
 			continue
@@ -80,6 +94,8 @@ func Compare(old, nw *Side, ov, nv *Version) []Diff {
 				}
 			}
 			add(n.Call.Func, "now-allows", sev, fmt.Sprintf("%s: refused before (%s), goes through now%s", who, clip(o.Error, 80), moved))
+		case fallback:
+			// The inputs differ, so only a caller let in now is comparable.
 		case o.OK && !n.OK:
 			sev := analyze.Low
 			if !outsider(n.Call.Persona) {
@@ -146,8 +162,15 @@ func describe(c Call) string {
 	if c.ArgSet != "none" && c.ArgSet != "" {
 		s += " with " + c.ArgSet + " arguments (" + clip(strings.Join(c.Args, ", "), 80) + ")"
 	}
-	for _, p := range c.Pre {
-		s += " right after " + p.Persona.Name + " called " + p.Func
+	if len(c.Pre) > 0 {
+		var steps []string
+		for _, p := range c.Pre {
+			steps = append(steps, p.Persona.Name+" called "+p.Func)
+		}
+		s += " right after " + strings.Join(steps, ", then ")
+	}
+	if c.Clock != nil {
+		s += " at " + c.Clock.Label
 	}
 	return s
 }

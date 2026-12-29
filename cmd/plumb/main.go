@@ -91,6 +91,8 @@ func run(args []string, stdout, stderr io.Writer) (code int) {
 	gnoBin := fs.String("gno", "", "gno command used by -simulate (default: gno on PATH); use the version that matches the chain")
 	simCalls := fs.Int("sim-calls", 300, "most generated calls per version for -simulate")
 	simKeep := fs.String("sim-keep", "", "keep the simulation's work folder at this path (for reading the generated tests)")
+	checkRemote := fs.String("check-remote", "", "comma-separated other nodes (up to 3) to read the same on-chain code and values from; a difference is reported")
+	simDepth := fs.Int("sim-depth", 3, "most calls in a row for -simulate, counting the one under test (1 to 4)")
 	depsMode := fs.String("deps", "auto", "read imported packages to follow checks and payments into them: auto (a local package tree, or the node when a version is on chain), node, off, or a folder laid out like gno's examples/")
 
 	// Allow flags before, between and after the two positional arguments;
@@ -185,6 +187,24 @@ func run(args []string, stdout, stderr io.Writer) (code int) {
 	}
 
 	opts := report.Options{Context: *ctxLines, IncludeTests: *tests, Tool: toolName, Version: version, Node: *remote, Height: *height, DepsCtx: ctx}
+	if *checkRemote != "" {
+		nodes := strings.Split(*checkRemote, ",")
+		if len(nodes) > 3 {
+			fmt.Fprintf(stderr, "%s: -check-remote takes at most 3 nodes\n", toolName)
+			return exitUsage
+		}
+		for _, n := range nodes {
+			n = strings.TrimSpace(n)
+			if !strings.HasPrefix(n, "https://") && !strings.HasPrefix(n, "http://") {
+				fmt.Fprintf(stderr, "%s: -check-remote: %q is not an http(s) address\n", toolName, n)
+				return exitUsage
+			}
+			if strings.HasPrefix(n, "http://") && !isLoopback(n) {
+				fmt.Fprintf(stderr, "%s: warning: %s is plain http, so its answer could be changed on the way. Prefer https.\n", toolName, n)
+			}
+			opts.Check = append(opts.Check, &source.Client{Remote: n, Height: *height})
+		}
+	}
 	if *readState {
 		opts.State = client
 	}
@@ -208,6 +228,10 @@ func run(args []string, stdout, stderr io.Writer) (code int) {
 	}
 	res := report.Build(oldP, newP, opts)
 	if *simulate {
+		if *simDepth < 1 || *simDepth > 4 {
+			fmt.Fprintf(stderr, "%s: -sim-depth must be between 1 and 4\n", toolName)
+			return exitUsage
+		}
 		if *simCalls < 1 || *simCalls > 2000 {
 			fmt.Fprintf(stderr, "%s: -sim-calls must be between 1 and 2000\n", toolName)
 			return exitUsage
@@ -218,7 +242,14 @@ func run(args []string, stdout, stderr io.Writer) (code int) {
 		if d == nil {
 			d = &source.Deps{Client: client, UseNode: oldP.Remote || newP.Remote}
 		}
-		report.Simulate(sctx, res, oldP, newP, d, sim.Config{Gno: *gnoBin, MaxCalls: *simCalls, Keep: *simKeep})
+		scfg := sim.Config{Gno: *gnoBin, MaxCalls: *simCalls, Keep: *simKeep, MaxDepth: *simDepth}
+		if oldP.Remote || newP.Remote {
+			// Try calls at the chain's own time and height too.
+			if h, t, err := client.Status(sctx); err == nil {
+				scfg.Height, scfg.Now = h, t
+			}
+		}
+		report.Simulate(sctx, res, oldP, newP, d, scfg)
 	}
 	switch *format {
 	case "json":
