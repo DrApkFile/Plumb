@@ -326,3 +326,26 @@ func TestChainsAndClocks(t *testing.T) {
 		t.Fatalf("clocked: %+v", tc)
 	}
 }
+
+func TestCallsRunInOneVersionOnlyAreReported(t *testing.T) {
+	call := Call{Key: "Withdraw|stranger|typical", Func: "Withdraw", Persona: Persona{Name: "stranger", Addr: "g1x"}, ArgSet: "typical"}
+	old := &Side{Built: true, Outcomes: map[string]*Outcome{call.Key: {Call: call, Ran: true, OK: false, Error: "no"}}}
+	nw := &Side{Built: true, Outcomes: map[string]*Outcome{call.Key: {Call: call, Ran: false, Error: "the run's result was too large"}}}
+	sh := analyze.Extract("gno.land/r/x/y", map[string]string{"y.gno": "package y\nfunc Withdraw(cur realm) {}\n"}, "")
+	v := &Version{Shape: sh}
+	ds := Compare(old, nw, v, v)
+	if len(ds) != 1 || ds[0].Kind != "not-compared" || ds[0].Severity != analyze.Medium || !strings.Contains(ds[0].Detail, "too large") {
+		t.Fatalf("got %+v", ds)
+	}
+}
+
+func TestSimulatorPathAndAddressesChangePerRun(t *testing.T) {
+	addrSalt = "aaaa"
+	a := FakeAddr("stranger")
+	addrSalt = "bbbb"
+	b := FakeAddr("stranger")
+	addrSalt = ""
+	if a == b || testPkgPath("aaaa", "p") == testPkgPath("bbbb", "p") || strings.Contains(testPkgPath("aaaa", "p"), "plumb") {
+		t.Fatalf("simulation is recognisable: %s %s %s", a, b, testPkgPath("aaaa", "p"))
+	}
+}

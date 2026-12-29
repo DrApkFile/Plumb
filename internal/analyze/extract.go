@@ -1040,7 +1040,15 @@ func readBody(fn *Func, body *ast.BlockStmt, imports map[string]string, text fun
 				fn.CoinSites++
 			}
 		case *ast.CallExpr:
-			switch fun := n.Fun.(type) {
+			// cross(f)(args), the older way to call a crossing function,
+			// reads as a call to f.
+			funExpr := n.Fun
+			if ce, ok := funExpr.(*ast.CallExpr); ok && len(ce.Args) == 1 {
+				if id, ok := ce.Fun.(*ast.Ident); ok && id.Name == "cross" {
+					funExpr = ce.Args[0]
+				}
+			}
+			switch fun := funExpr.(type) {
 			case *ast.Ident:
 				fn.Calls[fun.Name] = true
 				if _, imported := imports[fun.Name]; !imported {

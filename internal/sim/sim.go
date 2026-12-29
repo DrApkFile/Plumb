@@ -561,6 +561,32 @@ func LitsFrom(shapes ...*analyze.Shape) Lits {
 			}
 		}
 	}
+	// Named constants a function compares with (if code == recoveryCode):
+	// their values are inputs worth trying too.
+	for _, sh := range shapes {
+		if sh == nil {
+			continue
+		}
+		for _, cn := range sortedKeys(sh.Consts) {
+			c := sh.Consts[cn]
+			v := strings.TrimSpace(c.Text)
+			isStr := strings.HasPrefix(v, `"`) && keepStr(v)
+			isInt := v != "" && strings.Trim(strings.ReplaceAll(v, "_", ""), "0123456789") == "" && keepInt(v) && len(v) <= 18
+			if !isStr && !isInt {
+				continue
+			}
+			re := regexp.MustCompile(`(==|!=)\s*` + regexp.QuoteMeta(cn) + `\b|\b` + regexp.QuoteMeta(cn) + `\s*(==|!=)`)
+			for _, f := range sh.Funcs {
+				if re.MatchString(f.BodyNorm) {
+					if isStr {
+						addTo(byStr, f.Name, v)
+					} else {
+						addTo(byInt, f.Name, strings.ReplaceAll(v, "_", ""))
+					}
+				}
+			}
+		}
+	}
 	l := Lits{ByFunc: map[string]Lits{}}
 	for _, k := range sortedKeys(strs) {
 		l.Strings = append(l.Strings, k)
@@ -678,7 +704,7 @@ func Sequences(old, nw *Side, personas []Persona, max int) []Call {
 			if o.Call.Func != a || o.Call.Persona.Name != "stranger" || len(o.Call.Pre) > 0 || o.Call.Clock != nil {
 				continue
 			}
-			if o.Call.ArgSet != "typical" && o.Call.ArgSet != "none" && o.Call.ArgSet != "large" && o.Call.ArgSet != "million" && !strings.HasPrefix(o.Call.ArgSet, "literal") {
+			if o.Call.ArgSet == "negative" {
 				continue
 			}
 			if n := nw.Outcomes[k]; n != nil && o.OK && n.OK {
@@ -981,7 +1007,7 @@ func Clocks(cfg Config, shapes ...*analyze.Shape) []Clock {
 			out = append(out, Clock{Label: "chain id " + c, Unix: now.Unix(), Height: h, ChainID: c})
 		}
 	}
-	if len(chains) == 0 && anyChainID(shapes) {
+	if !chains["gnoland-1"] && anyChainID(shapes) {
 		out = append(out, Clock{Label: "chain id gnoland-1", Unix: now.Unix(), Height: h, ChainID: "gnoland-1"})
 	}
 	out = append(out,

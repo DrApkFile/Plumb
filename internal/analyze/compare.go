@@ -719,6 +719,8 @@ func Compare(old, new *Shape) []Finding {
 			f.Detail = "The new version imports " + p + ". The old version already read the caller through the standard library, so this is most likely the library move to unsafe; read the uses to be sure."
 		case strings.HasSuffix(p, "/unsafe") || p == "unsafe":
 			f.Severity, f.Detail = Medium, "The new version imports "+p+", which reads raw caller and realm details. Read every use: identity checks built on it are easy to get wrong."
+		case isRealmPath(p) && renderOnlyUse(new, p):
+			f.Detail = "The new version reads another realm, " + p + ", only to show pages (in Render and its helpers). Nothing it does there changes state or moves funds."
 		case isRealmPath(p):
 			f.Severity, f.Detail = Medium, "The new version calls into another realm, "+p+". Its behaviour, and anyone who controls it, now affects this one."
 		}
@@ -765,7 +767,7 @@ func Compare(old, new *Shape) []Finding {
 		o, n := old.Vars[k], new.Vars[k]
 		why := chargeWhy(old, new, k)
 		setting := policyNameRe.MatchString(k) || why != "" || new.DenomVar(k) || old.DenomVar(k) || usedByPayer(new, k) || new.Setting(k) != "" || old.Setting(k) != ""
-		if o != nil && normCode(o.Text) != normCode(n.Text) && n.Text != "" && setting && (isLiteralish(o.Text) || isLiteralish(n.Text)) {
+		if o != nil && startOf(old, k) != startOf(new, k) && n.Text != "" && setting && (isLiteralish(o.Text) || isLiteralish(n.Text)) {
 			sev := Medium
 			if why != "" && realm {
 				sev = High
@@ -2669,4 +2671,73 @@ func sensitive(sh *Shape) map[string]string {
 	}
 	sh.sens = out
 	return out
+}
+
+// startOf is a package variable's starting value, wherever it is set: in its
+// declaration, or else in init (the same value moved between the two is
+// no change).
+func startOf(sh *Shape, k string) string {
+	v := sh.Vars[k]
+	t := ""
+	if v != nil {
+		t = normCode(v.Text)
+	}
+	if t == "" {
+		for _, f := range sh.Inits() {
+			if x, ok := f.SetVals[k]; ok {
+				t = x
+			}
+		}
+	}
+	if m := regexp.MustCompile(`^(?:address|std\.Address)\((".*")\)$`).FindStringSubmatch(t); m != nil {
+		t = m[1]
+	}
+	return t
+}
+
+// renderOnlyUse: every function that uses import p is a page-rendering one
+// (Render, RenderXxx, render helpers) or is only called from those.
+func renderOnlyUse(sh *Shape, p string) bool {
+	users := map[string]bool{}
+	for k, f := range sh.Funcs {
+		for _, path := range f.PkgCalls {
+			if path == p {
+				users[k] = true
+			}
+		}
+	}
+	if len(users) == 0 {
+		return false
+	}
+	callers := map[string][]string{}
+	for k, f := range sh.Funcs {
+		for c := range f.Bare {
+			callers[c] = append(callers[c], k)
+		}
+	}
+	var renderish func(k string, depth int) bool
+	renderish = func(k string, depth int) bool {
+		f := sh.Funcs[k]
+		if f == nil || depth > 6 {
+			return false
+		}
+		if isRenderName(f.Name) {
+			return true
+		}
+		if f.Exported || f.Crossing || len(callers[f.Name]) == 0 {
+			return false
+		}
+		for _, c := range callers[f.Name] {
+			if !renderish(c, depth+1) {
+				return false
+			}
+		}
+		return true
+	}
+	for k := range users {
+		if !renderish(k, 0) {
+			return false
+		}
+	}
+	return true
 }
