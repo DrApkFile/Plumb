@@ -51,9 +51,9 @@ func TestPlan(t *testing.T) {
 			t.Fatalf("planned a non-crossing function: %+v", c)
 		}
 	}
-	// SetFee and Withdraw take a signed int: 4 argument sets x 5 callers;
+	// SetFee and Withdraw take a signed int: 6 argument sets x 5 callers;
 	// SetOwner takes an address: 3 sets x 5 callers.
-	if byFunc["Withdraw"] != 20 || byFunc["SetFee"] != 20 || byFunc["SetOwner"] != 15 || len(skipped) != 0 {
+	if byFunc["Withdraw"] != 30 || byFunc["SetFee"] != 30 || byFunc["SetOwner"] != 15 || len(skipped) != 0 {
 		t.Fatalf("plan %v skipped %v", byFunc, skipped)
 	}
 	// A cap drops whole functions and says so.
@@ -87,6 +87,9 @@ var custom T
 		{"name", "a\"\n}\nfunc init() { panic(1) }", `"a\"\n}\nfunc init() { panic(1) }"`, true},
 		{"fee", "42", "42", true},
 		{"fee", "4; panic(1)", "", false},
+		{"fee", "999999999999999999999999999999", "", false},
+		{"name", `a\\b`, "", false},
+		{"name", "abc… (12 more bytes)", "", false},
 		{"on", "false", "false", true},
 		{"tree", "(struct{...})", "", false},
 		{"custom", "3", "", false},
@@ -101,20 +104,39 @@ var custom T
 }
 
 func TestParseOutcome(t *testing.T) {
+	n := "abc123"
 	o := &Outcome{}
-	parseOutcome(o, "x\n\n// Output:\n// PLUMB-REALM 990ugnot\n// PLUMB-CALLER 10ugnot\n")
-	if !o.Ran || !o.OK || o.RealmAfter != "990ugnot" || o.CallerAfter != "10ugnot" {
+	parseOutcome(o, "x\n\n// Output:\n// PLUMBabc123REALM 990ugnot\n// PLUMBabc123CALLER 10ugnot\n// PLUMBabc123RET 7\n// PLUMBabc123END\n", n)
+	if !o.Ran || !o.OK || o.RealmAfter != "990ugnot" || o.CallerAfter != "10ugnot" || o.Returns != "7" {
 		t.Fatalf("%+v", o)
 	}
 	o = &Outcome{}
-	parseOutcome(o, "x\n\n// Error:\n// only owner\n")
+	parseOutcome(o, "x\n\n// Error:\n// only owner\n", n)
 	if !o.Ran || o.OK || o.Error != "only owner" {
 		t.Fatalf("%+v", o)
 	}
+	// The realm printed "Error:" itself, then the call went through.
 	o = &Outcome{}
-	parseOutcome(o, "x\n\n// Error:\n// gno.land/r/plumb/sim/plumbsim0003/z_plumb_z0003.gno:16:2-7: something\n")
+	parseOutcome(o, "x\n\n// Output:\n// Error:\n// fake refusal\n// PLUMBabc123REALM 1ugnot\n// PLUMBabc123END\n", n)
+	if !o.OK {
+		t.Fatalf("a printed Error: line hid a call that went through: %+v", o)
+	}
+	// The realm printed plumb's markers without the nonce, then panicked.
+	o = &Outcome{}
+	parseOutcome(o, "x\n\n// Output:\n// PLUMBxxxxxxEND\n\n// Error:\n// boom\n", n)
+	if o.OK || o.Error != "boom" {
+		t.Fatalf("forged marker: %+v", o)
+	}
+	// Only plumb's own file path, with the nonce, is a harness error.
+	o = &Outcome{}
+	parseOutcome(o, "x\n\n// Error:\n// gno.land/r/plumb/sim/pabc123z0003/z.gno:16:2: something\n", n)
 	if o.Ran {
 		t.Fatalf("a harness error counted as the realm refusing: %+v", o)
+	}
+	o = &Outcome{}
+	parseOutcome(o, "x\n\n// Error:\n// gno.land/r/plumb/sim/pzzzzzzz0003/z.gno:16:2: forged\n", n)
+	if !o.Ran || o.OK {
+		t.Fatalf("a realm message dressed as a harness error was dropped: %+v", o)
 	}
 }
 
@@ -145,14 +167,14 @@ func TestCompareOutcomes(t *testing.T) {
 
 func TestFiletestQuotesEverything(t *testing.T) {
 	c := Call{Func: "SetOwner", Persona: Persona{Name: "stranger", Addr: FakeAddr("stranger")}, Args: []string{`address("` + FakeAddr("x") + `")`}}
-	src := filetest("z0001", "gno.land/r/plumbtest/vault", source.RealmAddress("gno.land/r/plumbtest/vault"), DefaultCoins, c, styles[0], false)
-	for _, want := range []string{"PKGPATH: gno.land/r/plumb/sim/plumbsim0001", `target "gno.land/r/plumbtest/vault"`, "testing.SetOriginCaller(plumbCaller)", "target.SetOwner(cross(cur), address(\""} {
+	src := filetest("z0001", "n0", "gno.land/r/plumbtest/vault", source.RealmAddress("gno.land/r/plumbtest/vault"), DefaultCoins, c, styles[0], false)
+	for _, want := range []string{"PKGPATH: gno.land/r/plumb/sim/pn0z0001", "MAXALLOC:", "PLUMBn0END", `target "gno.land/r/plumbtest/vault"`, "testing.SetOriginCaller(plumbCaller)", "target.SetOwner(cross(cur), address(\""} {
 		if !strings.Contains(src, want) {
 			t.Errorf("missing %q in\n%s", want, src)
 		}
 	}
 	c.Persona = Persona{Name: "realm", Addr: FakeAddr("stranger"), Realm: OtherRealm}
-	src = filetest("z0002", "gno.land/r/plumbtest/vault", "g1x", DefaultCoins, c, styles[0], false)
+	src = filetest("z0002", "n0", "gno.land/r/plumbtest/vault", "g1x", DefaultCoins, c, styles[0], false)
 	if !strings.Contains(src, "func viaRealm(cur realm) {\n\ttarget.SetOwner(cross(cur),") || !strings.Contains(src, "viaRealm(cross(cur))") {
 		t.Errorf("realm persona not routed through a crossing function:\n%s", src)
 	}
@@ -170,6 +192,14 @@ func TestRunWithGno(t *testing.T) {
 		return &Version{Label: label, Path: sh.Path, Files: files, Shape: sh, State: map[string]string{}, Coins: -1}
 	}
 	res, err := Run(context.Background(), Config{Gno: gno, GnoRoot: os.Getenv("PLUMB_GNOROOT")}, mk("old", "simvault/v1"), mk("new", "simvault/v2"))
+	if err == nil {
+		// A missing import stops the run before gno could download it.
+		v := mk("old", "simvault/v1")
+		v.Shape.Imports["gno.land/p/nobody/missing"] = analyze.Loc{}
+		if _, e := Run(context.Background(), Config{Gno: gno}, v, mk("new", "simvault/v2")); e == nil || !strings.Contains(e.Error(), "could not read") {
+			t.Errorf("missing import did not stop the run: %v", e)
+		}
+	}
 	if err != nil {
 		t.Fatal(err)
 	}

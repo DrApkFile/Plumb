@@ -33,6 +33,7 @@ type SimSide struct {
 	Skipped   []string `json:"not_run,omitempty"`
 	Ran       int      `json:"calls_run"`
 	StateFrom string   `json:"state_from,omitempty"`
+	StateNote string   `json:"state_note,omitempty"`
 	Coins     int64    `json:"realm_coins_in_run"`
 }
 
@@ -42,8 +43,12 @@ type SimRow struct {
 	Cells map[string]string `json:"callers"` // persona -> "old/new", e.g. "no/yes"
 }
 
-// MaxSimDeps caps how many packages the simulation writes into its folder.
-const MaxSimDeps = 150
+// MaxSimDeps caps how many packages the simulation writes into its folder,
+// and MaxSimDepBytes how much they may hold together.
+const (
+	MaxSimDeps     = 150
+	MaxSimDepBytes = 64 << 20
+)
 
 var balanceRe = regexp.MustCompile(`^([0-9]{1,30})ugnot$`)
 
@@ -52,6 +57,7 @@ var balanceRe = regexp.MustCompile(`^([0-9]{1,30})ugnot$`)
 func Simulate(ctx context.Context, r *Result, oldP, newP *source.Package, deps *source.Deps, cfg sim.Config) {
 	sec := &SimSection{}
 	r.Sim = sec
+	trees := localTrees(oldP, analyze.Extract(pathOf(oldP, newP), oldP.Files, ""), newP, analyze.Extract(pathOf(newP, oldP), newP.Files, ""))
 	mk := func(label string, p *source.Package, side Side) (*sim.Version, error) {
 		path := side.Path
 		if path == "" {
@@ -74,12 +80,11 @@ func Simulate(ctx context.Context, r *Result, oldP, newP *source.Package, deps *
 			}
 		}
 		v.Deps = map[string]map[string]string{}
-		var trees []string
+		var tr []string
 		if !p.Remote {
-			if t := source.FindTree(p.Name, path); t != "" {
-				trees = append(trees, t)
-			}
+			tr = trees
 		}
+		total := 0
 		todo := sortedImports(v.Shape)
 		for len(todo) > 0 && len(v.Deps) < MaxSimDeps {
 			ip := todo[0]
@@ -90,9 +95,15 @@ func Simulate(ctx context.Context, r *Result, oldP, newP *source.Package, deps *
 			if deps == nil {
 				break
 			}
-			dp, err := deps.Load(ctx, ip, trees)
+			dp, err := deps.Load(ctx, ip, tr)
 			if err != nil {
-				continue // gno itself reports what is missing
+				continue // reported as missing before the run
+			}
+			for _, f := range dp.Files {
+				total += len(f)
+			}
+			if total > MaxSimDepBytes {
+				return nil, fmt.Errorf("the %s version's imports hold more than %d bytes; plumb stops there", label, MaxSimDepBytes)
 			}
 			v.Deps[ip] = dp.Files
 			todo = append(todo, sortedImports(analyze.Extract(ip, dp.Files, ""))...)
@@ -107,8 +118,16 @@ func Simulate(ctx context.Context, r *Result, oldP, newP *source.Package, deps *
 			// A new version that is not deployed runs with the old realm's
 			// values, for variables it declares under the same name: as if
 			// it took over today's state.
+			// A value the new version sets in its own init is what a fresh
+			// deployment would hold, so it is not overwritten.
+			setByInit := map[string]bool{}
+			for _, f := range nv.Shape.Inits() {
+				for k := range f.Assigns {
+					setByInit[k] = true
+				}
+			}
 			for n, val := range ov.State {
-				if _, ok := nv.Shape.Vars[n]; ok {
+				if _, ok := nv.Shape.Vars[n]; ok && !setByInit[n] {
 					nv.State[n] = val
 				}
 			}
@@ -130,8 +149,21 @@ func Simulate(ctx context.Context, r *Result, oldP, newP *source.Package, deps *
 			}
 		}
 	}
+	if err == nil && sec.Ran && (!sec.Old.Built || !sec.New.Built) {
+		err = fmt.Errorf("a version could not be built for the simulation")
+	}
 	if err != nil {
-		sec.Error = err.Error()
+		if sec.Error == "" {
+			sec.Error = err.Error()
+		}
+		// Asked for and not done: say so where -fail-on sees it.
+		r.Findings = append(r.Findings, analyze.Finding{Severity: analyze.Medium, Level: "medium", Rule: "PL21",
+			Title: "Simulation did not run", Detail: "The simulation was asked for but did not run: " + firstLineOf(sec.Error) + " Nothing was learned from running the code."})
+		analyze.Sort(r.Findings)
+		r.Counts = map[string]int{}
+		for _, f := range r.Findings {
+			r.Counts[f.Level]++
+		}
 	}
 }
 
@@ -145,7 +177,7 @@ func fill(sec *SimSection, res *sim.Result) {
 		if s == nil {
 			return nil
 		}
-		ss := &SimSide{Built: s.Built, BuildErr: s.BuildErr, Copied: s.Copied, NotCopied: s.NotCopied, Skipped: s.Skipped, StateFrom: s.StateFrom, Coins: s.Coins}
+		ss := &SimSide{Built: s.Built, BuildErr: s.BuildErr, Copied: s.Copied, NotCopied: s.NotCopied, Skipped: s.Skipped, StateFrom: s.StateFrom, StateNote: s.StateNote, Coins: s.Coins}
 		for _, o := range s.Outcomes {
 			if o.Ran {
 				ss.Ran++
@@ -193,6 +225,9 @@ func simLines(sec *SimSection) []string {
 				from = s.side.StateFrom + " on chain"
 			}
 			line += "; values copied from " + from + ": " + strings.Join(s.side.Copied, ", ")
+		}
+		if s.side.StateNote != "" {
+			line += "; " + s.side.StateNote
 		}
 		if len(s.side.NotCopied) > 0 {
 			line += "; not copied (not a simple value): " + strings.Join(s.side.NotCopied, ", ")

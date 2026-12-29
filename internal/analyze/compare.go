@@ -267,6 +267,13 @@ func reaches(sh *Shape, fn *Func, names []string) (call, via string) {
 	return
 }
 
+// Reaches reports whether fn, or a helper it calls (in this package or a read
+// import), calls name.
+func Reaches(sh *Shape, fn *Func, name string) bool {
+	c, _ := reaches(sh, fn, []string{name})
+	return c != ""
+}
+
 // writes reports whether fn changes package-level state of its realm.
 func writes(sh *Shape, fn *Func) bool {
 	for v := range fn.Assigns {

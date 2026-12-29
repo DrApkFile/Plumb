@@ -152,7 +152,7 @@ func LoadDir(dir string) (*Package, error) {
 	p := &Package{Name: filepath.Clean(dir), Files: map[string]string{}}
 	total := 0
 	for _, e := range entries {
-		if e.IsDir() || !e.Type().IsRegular() && e.Type()&fs.ModeSymlink == 0 {
+		if e.IsDir() {
 			continue
 		}
 		name := e.Name()
@@ -163,16 +163,29 @@ func LoadDir(dir string) (*Package, error) {
 			return nil, fmt.Errorf("%s: refusing a file name with control or hidden characters (%q)", dir, name)
 		}
 		full := filepath.Join(dir, name)
-		info, err := os.Stat(full) // follows symlinks
-		if err != nil || !info.Mode().IsRegular() {
-			continue
-		}
-		if info.Size() > MaxFileSize {
-			return nil, fmt.Errorf("%s is larger than %d bytes", full, MaxFileSize)
-		}
-		b, err := os.ReadFile(full)
+		// A link could point anywhere on this machine (a secret, the
+		// environment), and its target would be printed in the report.
+		info, err := os.Lstat(full)
 		if err != nil {
 			return nil, err
+		}
+		if info.Mode()&fs.ModeSymlink != 0 {
+			return nil, fmt.Errorf("%s is a symbolic link; plumb reads only plain files", full)
+		}
+		if !info.Mode().IsRegular() {
+			continue
+		}
+		f, err := os.Open(full)
+		if err != nil {
+			return nil, err
+		}
+		b, err := io.ReadAll(io.LimitReader(f, MaxFileSize+1))
+		f.Close()
+		if err != nil {
+			return nil, err
+		}
+		if len(b) > MaxFileSize {
+			return nil, fmt.Errorf("%s is larger than %d bytes", full, MaxFileSize)
 		}
 		p.Files[name] = string(b)
 		total += len(b)
@@ -479,7 +492,7 @@ func (d *Deps) load(ctx context.Context, pkgPath string, trees []string) (*Packa
 		if err != nil || strings.HasPrefix(rel, "..") {
 			continue
 		}
-		if st, err := os.Stat(dir); err == nil && st.IsDir() {
+		if st, err := os.Lstat(dir); err == nil && st.IsDir() {
 			p, err := LoadDir(dir)
 			if err != nil {
 				return nil, err

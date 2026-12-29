@@ -304,3 +304,16 @@ func TestDeps(t *testing.T) {
 		t.Fatal("IsStdlib")
 	}
 }
+
+func TestLoadDirRefusesLinks(t *testing.T) {
+	dir := t.TempDir()
+	secret := filepath.Join(t.TempDir(), "secret")
+	os.WriteFile(secret, []byte("token=hunter2"), 0o600)
+	os.WriteFile(filepath.Join(dir, "a.gno"), []byte("package a\n"), 0o644)
+	if err := os.Symlink(secret, filepath.Join(dir, "README.md")); err != nil {
+		t.Skip("no symlinks here")
+	}
+	if _, err := LoadDir(dir); err == nil || !strings.Contains(err.Error(), "symbolic link") {
+		t.Fatalf("a link was followed: %v", err)
+	}
+}

@@ -89,7 +89,7 @@ func run(args []string, stdout, stderr io.Writer) (code int) {
 	readState := fs.Bool("state", true, "for on-chain realms, also show the coins they hold and current values of who is in charge, fees, limits and pause switches (read-only queries)")
 	simulate := fs.Bool("simulate", false, "also run both versions in a local GnoVM with generated calls from several callers, and report what behaves differently (needs the gno command; nothing is signed or sent)")
 	gnoBin := fs.String("gno", "", "gno command used by -simulate (default: gno on PATH); use the version that matches the chain")
-	simCalls := fs.Int("sim-calls", 160, "most generated calls per version for -simulate")
+	simCalls := fs.Int("sim-calls", 300, "most generated calls per version for -simulate")
 	simKeep := fs.String("sim-keep", "", "keep the simulation's work folder at this path (for reading the generated tests)")
 	depsMode := fs.String("deps", "auto", "read imported packages to follow checks and payments into them: auto (a local package tree, or the node when a version is on chain), node, off, or a folder laid out like gno's examples/")
 

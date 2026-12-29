@@ -15,7 +15,9 @@ package sim
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"os"
@@ -37,7 +39,8 @@ type Config struct {
 	GnoRoot  string        // GNOROOT for the gno command ("" leaves it as is)
 	Timeout  time.Duration // for each gno test run
 	MaxCalls int           // generated calls per version
-	Keep     string        // when set, the work folder is kept here
+	Keep     string        // when set, the work folder is kept here (it must be empty or missing)
+	Nonce    string        // set by Run: marks plumb's own files and output
 }
 
 // Version is one side to run.
@@ -58,6 +61,17 @@ type Version struct {
 	StateFrom string
 }
 
+// MaxAlloc caps memory for each generated call (the MAXALLOC directive), so
+// code under review cannot exhaust this machine's memory.
+const MaxAlloc = 500_000_000
+
+// SendCoins is what a call sends along when the function (or a helper it
+// calls) reads the coins sent with it.
+const SendCoins = 1000
+
+// CallerCoins is what each caller holds before its call.
+const CallerCoins = 1_000_000
+
 // DefaultCoins is what the realm holds at the start of each call when the
 // chain shows less (or the version is not deployed), so payouts can be seen.
 const DefaultCoins = 1_000_000
@@ -76,6 +90,7 @@ type Call struct {
 	Func    string
 	Persona Persona
 	Args    []string // Gno expressions
+	Results []string // result types
 	ArgSet  string
 	Send    int64 // ugnot sent with the call
 }
@@ -102,6 +117,7 @@ type Side struct {
 	Skipped   []string // functions not run, with why
 	Style     string
 	StateFrom string
+	StateNote string
 	Coins     int64 // ugnot the realm held at the start of each call
 }
 
@@ -141,22 +157,22 @@ func FakeAddr(label string) string {
 
 // Supported parameter types and the values tried for each, per set.
 var argValues = map[string]map[string]string{
-	"int":     {"typical": "10000", "zero": "0", "large": "1000000000000", "negative": "-1"},
-	"int64":   {"typical": "10000", "zero": "0", "large": "1000000000000", "negative": "-1"},
-	"int32":   {"typical": "10000", "zero": "0", "large": "2147483647", "negative": "-1"},
-	"int16":   {"typical": "10000", "zero": "0", "large": "32767", "negative": "-1"},
-	"int8":    {"typical": "100", "zero": "0", "large": "127", "negative": "-1"},
-	"uint":    {"typical": "10000", "zero": "0", "large": "1000000000000", "negative": "0"},
-	"uint64":  {"typical": "10000", "zero": "0", "large": "1000000000000", "negative": "0"},
-	"uint32":  {"typical": "10000", "zero": "0", "large": "4294967295", "negative": "0"},
-	"uint16":  {"typical": "10000", "zero": "0", "large": "65535", "negative": "0"},
-	"uint8":   {"typical": "100", "zero": "0", "large": "255", "negative": "0"},
-	"bool":    {"typical": "true", "zero": "false", "large": "true", "negative": "false"},
-	"string":  {"typical": `"plumb"`, "zero": `""`, "large": strconv.Quote(strings.Repeat("plumb", 60)), "negative": `"-1"`},
+	"int":     {"typical": "10000", "zero": "0", "large": "1000000000000", "negative": "-1", "one": "1", "million": "1000000"},
+	"int64":   {"typical": "10000", "zero": "0", "large": "1000000000000", "negative": "-1", "one": "1", "million": "1000000"},
+	"int32":   {"typical": "10000", "zero": "0", "large": "2147483647", "negative": "-1", "one": "1", "million": "1000000"},
+	"int16":   {"typical": "10000", "zero": "0", "large": "32767", "negative": "-1", "one": "1", "million": "30000"},
+	"int8":    {"typical": "100", "zero": "0", "large": "127", "negative": "-1", "one": "1", "million": "100"},
+	"uint":    {"typical": "10000", "zero": "0", "large": "1000000000000", "negative": "0", "one": "1", "million": "1000000"},
+	"uint64":  {"typical": "10000", "zero": "0", "large": "1000000000000", "negative": "0", "one": "1", "million": "1000000"},
+	"uint32":  {"typical": "10000", "zero": "0", "large": "4294967295", "negative": "0", "one": "1", "million": "1000000"},
+	"uint16":  {"typical": "10000", "zero": "0", "large": "65535", "negative": "0", "one": "1", "million": "60000"},
+	"uint8":   {"typical": "100", "zero": "0", "large": "255", "negative": "0", "one": "1", "million": "200"},
+	"bool":    {"typical": "true", "zero": "false", "large": "true", "negative": "false", "one": "true", "million": "false"},
+	"string":  {"typical": `"plumb"`, "zero": `""`, "large": strconv.Quote(strings.Repeat("plumb", 60)), "negative": `"-1"`, "one": `"admin"`, "million": `"1000000"`},
 	"address": {}, // filled per call
 }
 
-var argSets = []string{"typical", "zero", "large", "negative"}
+var argSets = []string{"typical", "zero", "large", "negative", "one", "million"}
 
 // splitSig turns "(realm, int64, address) string" into its parameter and
 // result types.
@@ -231,9 +247,10 @@ func printable(t string) bool {
 // at max calls.
 func Plan(sh *analyze.Shape, personas []Persona, max int) (calls []Call, skipped []string) {
 	type cand struct {
-		f      *analyze.Func
-		params []string
-		weight int
+		f       *analyze.Func
+		params  []string
+		weight  int
+		results []string
 	}
 	var cands []cand
 	keys := make([]string, 0, len(sh.Funcs))
@@ -246,7 +263,7 @@ func Plan(sh *analyze.Shape, personas []Persona, max int) (calls []Call, skipped
 		if !f.Exported || f.Recv != "" || !f.Crossing || f.Name == "init" || f.Name == "Render" || f.Approx || !identRe.MatchString(f.Name) {
 			continue
 		}
-		params, _ := splitSig(f.Sig)
+		params, results := splitSig(f.Sig)
 		if len(params) == 0 || params[0] != "realm" {
 			continue
 		}
@@ -271,15 +288,22 @@ func Plan(sh *analyze.Shape, personas []Persona, max int) (calls []Call, skipped
 		if len(f.Assigns) > 0 {
 			w++
 		}
-		cands = append(cands, cand{f, params[1:], w})
+		cands = append(cands, cand{f, params[1:], w, results})
 	}
 	sort.SliceStable(cands, func(i, j int) bool { return cands[i].weight > cands[j].weight })
 	for _, c := range cands {
-		sets := argSets
-		if len(c.params) == 0 {
+		var sets []string
+		switch {
+		case len(c.params) == 0:
 			sets = []string{"none"}
-		} else if !hasSigned(c.params) {
-			sets = argSets[:3]
+		case !hasNumbers(c.params):
+			sets = argSets[:3] // addresses, strings and switches
+		default:
+			for _, set := range argSets {
+				if set != "negative" || hasSigned(c.params) {
+					sets = append(sets, set)
+				}
+			}
 		}
 		var batch []Call
 		for _, pe := range personas {
@@ -289,10 +313,10 @@ func Plan(sh *analyze.Shape, personas []Persona, max int) (calls []Call, skipped
 					args = append(args, argFor(normType(p), set, pe))
 				}
 				send := int64(0)
-				if c.f.Calls["OriginSend"] {
-					send = 1000
+				if analyze.Reaches(sh, c.f, "OriginSend") {
+					send = SendCoins
 				}
-				batch = append(batch, Call{Key: c.f.Name + "|" + pe.Name + "|" + set, Func: c.f.Name, Persona: pe, Args: args, ArgSet: set, Send: send})
+				batch = append(batch, Call{Key: c.f.Name + "|" + pe.Name + "|" + set, Func: c.f.Name, Persona: pe, Args: args, Results: c.results, ArgSet: set, Send: send})
 			}
 		}
 		if max > 0 && len(calls)+len(batch) > max {
@@ -302,6 +326,15 @@ func Plan(sh *analyze.Shape, personas []Persona, max int) (calls []Call, skipped
 		calls = append(calls, batch...)
 	}
 	return
+}
+
+func hasNumbers(params []string) bool {
+	for _, p := range params {
+		if t := normType(p); strings.HasPrefix(t, "int") || strings.HasPrefix(t, "uint") || t == "string" {
+			return true
+		}
+	}
+	return false
 }
 
 func hasSigned(params []string) bool {
@@ -346,7 +379,7 @@ func Run(ctx context.Context, cfg Config, old, nw *Version) (*Result, error) {
 		cfg.Timeout = 3 * time.Minute
 	}
 	if cfg.MaxCalls == 0 {
-		cfg.MaxCalls = 160
+		cfg.MaxCalls = 300
 	}
 	// Both versions start from the same coins, so amounts compare.
 	common := int64(DefaultCoins)
@@ -358,7 +391,22 @@ func Run(ctx context.Context, cfg Config, old, nw *Version) (*Result, error) {
 	old.Coins, nw.Coins = common, common
 	personas := Personas(old, nw)
 	res := &Result{Personas: personas, Gno: cfg.Gno}
+	nb := make([]byte, 5)
+	if _, err := rand.Read(nb); err != nil {
+		return nil, err
+	}
+	cfg.Nonce = hex.EncodeToString(nb)
+	for _, v := range []*Version{old, nw} {
+		if missing := MissingImports(v); len(missing) > 0 {
+			return nil, fmt.Errorf("the %s version imports packages plumb could not read (%s); the simulation runs offline, so pass -deps node or a package tree that holds them", v.Label, strings.Join(clipList(missing, 4), ", "))
+		}
+	}
 	work := cfg.Keep
+	if work != "" {
+		if ents, err := os.ReadDir(work); err == nil && len(ents) > 0 {
+			return nil, fmt.Errorf("-sim-keep folder %s is not empty; give a new or empty folder", work)
+		}
+	}
 	if work == "" {
 		var err error
 		work, err = os.MkdirTemp("", "plumb-sim-")
@@ -399,7 +447,14 @@ func Personas(old, nw *Version) []Persona {
 			}
 			a := v.State[n]
 			if !addrRe.MatchString(a) {
-				if val := v.Shape.Vars[n]; val != nil {
+				// What a fresh deployment would hold: init's value, else the
+				// declaration's.
+				for _, f := range v.Shape.Inits() {
+					if m := analyze.AddrRe.FindString(f.SetVals[n]); m != "" {
+						a = m
+					}
+				}
+				if val := v.Shape.Vars[n]; val != nil && !addrRe.MatchString(a) {
 					if m := analyze.AddrRe.FindString(val.Text); m != "" {
 						a = m
 					}
@@ -440,7 +495,7 @@ var styles = []style{
 
 func runVersion(ctx context.Context, cfg Config, ws string, v *Version, calls []Call) *Side {
 	side := &Side{Label: v.Label, Outcomes: map[string]*Outcome{}, StateFrom: v.StateFrom}
-	if err := writeWorkspace(ws, v, side); err != nil {
+	if err := writeWorkspace(ws, cfg.Nonce, v, side); err != nil {
 		side.BuildErr = err.Error()
 		return side
 	}
@@ -454,18 +509,18 @@ func runVersion(ctx context.Context, cfg Config, ws string, v *Version, calls []
 	for _, st := range styles {
 		// A probe: the package and one file in this dialect must type-check.
 		pdir := filepath.Join(ws, "pkg")
-		clearFiletests(pdir)
+		clearFiletests(pdir, cfg.Nonce)
 		var probe Call
 		if len(calls) > 0 {
 			probe = calls[0]
 		}
-		if err := os.WriteFile(filepath.Join(pdir, "z_plumb_probe_filetest.gno"), []byte(filetest("probe", v.Path, realmAddr, coins, probe, st, true)), 0o644); err != nil {
+		if err := os.WriteFile(filepath.Join(pdir, ftName(cfg.Nonce, "probe")), []byte(filetest("probe", cfg.Nonce, v.Path, realmAddr, coins, probe, st, true)), 0o644); err != nil {
 			side.BuildErr = err.Error()
 			return side
 		}
 		out, _ := runGno(ctx, cfg, ws)
-		pb, _ := os.ReadFile(filepath.Join(pdir, "z_plumb_probe_filetest.gno"))
-		if strings.Contains(string(pb), "\n// Output:\n") && !strings.Contains(string(pb), "\n// Error:\n") {
+		pb, _ := os.ReadFile(filepath.Join(pdir, ftName(cfg.Nonce, "probe")))
+		if strings.Contains(string(pb), "\n// "+marker(cfg.Nonce, "PROBE")) {
 			side.Style = st.name
 			break
 		}
@@ -474,7 +529,7 @@ func runVersion(ctx context.Context, cfg Config, ws string, v *Version, calls []
 			lastErr = directive(string(pb)[i+len("\n// Error:\n"):]) + " / " + out
 		}
 	}
-	clearFiletests(filepath.Join(ws, "pkg"))
+	clearFiletests(filepath.Join(ws, "pkg"), cfg.Nonce)
 	if side.Style == "" {
 		side.BuildErr = "the gno command could not build this version with the simulation's calls: " + firstLines(lastErr, 6)
 		return side
@@ -490,7 +545,7 @@ func runVersion(ctx context.Context, cfg Config, ws string, v *Version, calls []
 	for i, c := range calls {
 		id := fmt.Sprintf("z%04d", i)
 		names[id] = c
-		if err := os.WriteFile(filepath.Join(ws, "pkg", "z_plumb_"+id+"_filetest.gno"), []byte(filetest(id, v.Path, realmAddr, coins, c, st, false)), 0o644); err != nil {
+		if err := os.WriteFile(filepath.Join(ws, "pkg", ftName(cfg.Nonce, id)), []byte(filetest(id, cfg.Nonce, v.Path, realmAddr, coins, c, st, false)), 0o644); err != nil {
 			side.BuildErr = err.Error()
 			return side
 		}
@@ -506,13 +561,13 @@ func runVersion(ctx context.Context, cfg Config, ws string, v *Version, calls []
 			side.BuildErr = "the run was stopped: " + ctx.Err().Error()
 			break
 		}
-		bad := typeErrFiles(out)
+		bad := typeErrFiles(out, cfg.Nonce)
 		if len(bad) == 0 {
 			break
 		}
 		for id, msg := range bad {
 			broken[id] = msg
-			os.Remove(filepath.Join(ws, "pkg", "z_plumb_"+id+"_filetest.gno"))
+			os.Remove(filepath.Join(ws, "pkg", ftName(cfg.Nonce, id)))
 		}
 	}
 	for id, c := range names {
@@ -522,17 +577,17 @@ func runVersion(ctx context.Context, cfg Config, ws string, v *Version, calls []
 			side.Outcomes[c.Key] = o
 			continue
 		}
-		b, rerr := os.ReadFile(filepath.Join(ws, "pkg", "z_plumb_"+id+"_filetest.gno"))
+		b, rerr := os.ReadFile(filepath.Join(ws, "pkg", ftName(cfg.Nonce, id)))
 		switch {
 		case rerr != nil:
 			o.Error = "could not read the run's result"
 		case len(b) > 1<<20:
 			o.Error = "the run's result was too large"
 		default:
-			parseOutcome(o, string(b))
+			parseOutcome(o, string(b), cfg.Nonce)
 		}
 		if !o.Ran && o.Error == "" {
-			if line := lineFor(out, "z_plumb_"+id+"_filetest.gno"); line != "" {
+			if line := lineFor(out, ftName(cfg.Nonce, id)); line != "" {
 				o.Error = "did not run: " + line
 			} else {
 				o.Error = "did not run"
@@ -549,12 +604,15 @@ func runVersion(ctx context.Context, cfg Config, ws string, v *Version, calls []
 // sees a realm, not a user, as its caller.
 const OtherRealm = "a realm in between (the test's own)"
 
-var typeErrRe = regexp.MustCompile(`(?m)z_plumb_(z[0-9]{4})_filetest\.gno:[0-9:]+ (.*)$`)
+// ftName is the name of a generated filetest; the nonce keeps it apart from
+// any file the package under review ships.
+func ftName(nonce, id string) string { return "z_plumb_" + nonce + "_" + id + "_filetest.gno" }
 
 // typeErrFiles lists the generated files the gno command refused to build.
-func typeErrFiles(out string) map[string]string {
+func typeErrFiles(out, nonce string) map[string]string {
 	bad := map[string]string{}
-	for _, m := range typeErrRe.FindAllStringSubmatch(out, -1) {
+	re := regexp.MustCompile(`(?m)z_plumb_` + nonce + `_(z[0-9]{4})_filetest\.gno:[0-9:]+ (.*)$`)
+	for _, m := range re.FindAllStringSubmatch(out, -1) {
 		if _, seen := bad[m[1]]; !seen {
 			bad[m[1]] = clip(m[2], 200)
 		}
@@ -562,10 +620,10 @@ func typeErrFiles(out string) map[string]string {
 	return bad
 }
 
-func clearFiletests(dir string) {
+func clearFiletests(dir, nonce string) {
 	ents, _ := os.ReadDir(dir)
 	for _, e := range ents {
-		if strings.HasPrefix(e.Name(), "z_plumb_") {
+		if strings.HasPrefix(e.Name(), "z_plumb_"+nonce+"_") {
 			os.Remove(filepath.Join(dir, e.Name()))
 		}
 	}
@@ -578,7 +636,11 @@ func runGno(ctx context.Context, cfg Config, ws string) (string, error) {
 	cmd.Dir = ws
 	home := filepath.Join(ws, ".gnohome")
 	os.MkdirAll(home, 0o700)
-	env := []string{"GNOHOME=" + home, "HOME=" + home, "PATH=" + os.Getenv("PATH")}
+	// Offline: every import is already in the folder, and a proxy that goes
+	// nowhere stops gno from downloading anything a package names.
+	dead := "http://127.0.0.1:9"
+	env := []string{"GNOHOME=" + home, "HOME=" + home, "PATH=" + os.Getenv("PATH"),
+		"HTTPS_PROXY=" + dead, "HTTP_PROXY=" + dead, "ALL_PROXY=" + dead, "https_proxy=" + dead, "http_proxy=" + dead, "NO_PROXY=", "no_proxy="}
 	if cfg.GnoRoot != "" {
 		env = append(env, "GNOROOT="+cfg.GnoRoot)
 	} else if r := os.Getenv("GNOROOT"); r != "" {
@@ -595,7 +657,7 @@ func runGno(ctx context.Context, cfg Config, ws string) (string, error) {
 	return out, err
 }
 
-func writeWorkspace(ws string, v *Version, side *Side) error {
+func writeWorkspace(ws, nonce string, v *Version, side *Side) error {
 	if !pathRe.MatchString(v.Path) || strings.Contains(v.Path, "..") {
 		return fmt.Errorf("refusing an odd package path %q", v.Path)
 	}
@@ -606,9 +668,18 @@ func writeWorkspace(ws string, v *Version, side *Side) error {
 		return err
 	}
 	pkgName := ""
-	for name, src := range v.Files {
+	stateFile := "zzzzzzzzzzzz_plumb_" + nonce + "_state.gno"
+	lastFile := ""
+	for _, name := range sortedKeys(v.Files) {
+		src := v.Files[name]
 		if !safeFile(name) || analyze.IsTestFile(name) {
 			continue
+		}
+		if strings.HasPrefix(name, "z_plumb_"+nonce) {
+			return errors.New("a package file has plumb's own file name")
+		}
+		if strings.HasSuffix(name, ".gno") && name > lastFile {
+			lastFile = name
 		}
 		if name == "gnomod.toml" {
 			continue
@@ -644,7 +715,15 @@ func writeWorkspace(ws string, v *Version, side *Side) error {
 		}
 		os.WriteFile(filepath.Join(dir, "gnomod.toml"), []byte(gnomod(p, files["gnomod.toml"])), 0o644)
 	}
-	// Copy simple on-chain values in with one more init, run last.
+	// Copy simple on-chain values in with one more init, run last (init
+	// functions run in file-name order, so it must sort after every file).
+	if lastFile > stateFile && len(v.State) > 0 {
+		for _, n := range sortedKeys(v.State) {
+			side.NotCopied = append(side.NotCopied, n)
+		}
+		side.StateNote = "a package file sorts after plumb's state file, so no values were copied"
+		return nil
+	}
 	var lines []string
 	for _, n := range sortedKeys(v.State) {
 		lit, ok := literalFor(v.Shape, n, v.State[n])
@@ -657,15 +736,12 @@ func writeWorkspace(ws string, v *Version, side *Side) error {
 	}
 	if len(lines) > 0 {
 		src := "package " + pkgName + "\n\n// Written by plumb's simulation: values copied from the chain.\nfunc init() {\n" + strings.Join(lines, "\n") + "\n}\n"
-		if err := os.WriteFile(filepath.Join(ws, "pkg", "zzzz_plumb_state.gno"), []byte(src), 0o644); err != nil {
+		if err := os.WriteFile(filepath.Join(ws, "pkg", stateFile), []byte(src), 0o644); err != nil {
 			return err
 		}
 	}
 	return nil
 }
-
-// harnessErrRe: an error located in plumb's own generated file.
-var harnessErrRe = regexp.MustCompile(`gno\.land/r/plumb/sim/plumbsim[0-9a-z]+/z_plumb_`)
 
 var gnoVerRe = regexp.MustCompile(`(?m)^gno\s*=\s*"([0-9.]+)"`)
 
@@ -695,7 +771,7 @@ func safeFile(name string) bool {
 // plumb can tell, or reports false.
 func literalFor(sh *analyze.Shape, name, val string) (string, bool) {
 	v := sh.Vars[name]
-	if v == nil || !identRe.MatchString(name) || strings.HasPrefix(val, "(") {
+	if v == nil || !identRe.MatchString(name) || strings.HasPrefix(val, "(") || strings.Contains(val, "…") {
 		return "", false
 	}
 	t := normType(v.Type)
@@ -717,24 +793,36 @@ func literalFor(sh *analyze.Shape, name, val string) (string, bool) {
 			return `address("` + val + `")`, true
 		}
 	case "string":
+		// The node renders strings with Go escapes; one with a backslash
+		// cannot be copied back exactly, so it is left out.
+		if strings.Contains(val, "\\") {
+			return "", false
+		}
 		return strconv.Quote(val), true
 	case "bool":
 		if val == "true" || val == "false" {
 			return val, true
 		}
-	case "int", "int64", "int32", "uint", "uint64", "uint32":
-		if intRe.MatchString(val) {
-			return val, true
+	case "int", "int64", "int32":
+		if n, err := strconv.ParseInt(val, 10, 64); err == nil && (t != "int32" || n == int64(int32(n))) {
+			return strconv.FormatInt(n, 10), true
+		}
+	case "uint", "uint64", "uint32":
+		if n, err := strconv.ParseUint(val, 10, 64); err == nil && (t != "uint32" || n == uint64(uint32(n))) {
+			return strconv.FormatUint(n, 10), true
 		}
 	}
 	return "", false
 }
 
-func filetest(id, pkgPath, realmAddr string, coins int64, c Call, st style, probe bool) string {
+// marker is what plumb prints after a call, with the run's nonce, so the
+// code under review cannot print lines that pass for plumb's own.
+func marker(nonce, what string) string { return "PLUMB" + nonce + what }
+
+func filetest(id, nonce, pkgPath, realmAddr string, coins int64, c Call, st style, probe bool) string {
 	var b strings.Builder
-	pkg := "plumbsim" + strings.TrimPrefix(id, "z")
-	imp := fmt.Sprintf("\ttarget %q\n", pkgPath)
-	fmt.Fprintf(&b, "// PKGPATH: gno.land/r/plumb/sim/%s\n\npackage %s\n\nimport (\n\t\"chain\"\n\t\"chain/banker\"\n\t\"testing\"\n\n%s)\n\n", pkg, pkg, imp)
+	pkg := "p" + nonce + id
+	fmt.Fprintf(&b, "// PKGPATH: gno.land/r/plumb/sim/%s\n// MAXALLOC: %d\n\npackage %s\n\nimport (\n\t\"chain\"\n\t\"chain/banker\"\n\t\"testing\"\n\n\ttarget %q\n)\n\n", pkg, MaxAlloc, pkg, pkgPath)
 	fmt.Fprintf(&b, "func coins(a address) string { return %s }\n\n", fmt.Sprintf(st.coins, "a"))
 	if c.Persona.Realm != "" && !probe {
 		fmt.Fprintf(&b, "func viaRealm(cur realm) {\n\ttarget.%s(%s)\n}\n\n", c.Func, strings.Join(append([]string{fwdCross(st)}, c.Args...), ", "))
@@ -742,7 +830,7 @@ func filetest(id, pkgPath, realmAddr string, coins int64, c Call, st style, prob
 	fmt.Fprintf(&b, "func %s {\n", st.mainSig)
 	fmt.Fprintf(&b, "\tplumbRealm := address(%q)\n", realmAddr)
 	if probe {
-		fmt.Fprintf(&b, "\tprintln(\"PLUMB-PROBE\", coins(plumbRealm))\n")
+		fmt.Fprintf(&b, "\tprintln(%q, coins(plumbRealm))\n", marker(nonce, "PROBE"))
 		if c.Func != "" {
 			fmt.Fprintf(&b, "\tif false {\n\t\ttarget.%s(%s)\n\t}\n", c.Func, strings.Join(append([]string{st.crossArg}, c.Args...), ", "))
 		}
@@ -751,20 +839,40 @@ func filetest(id, pkgPath, realmAddr string, coins int64, c Call, st style, prob
 	}
 	fmt.Fprintf(&b, "\ttesting.IssueCoins(plumbRealm, chain.Coins{{\"ugnot\", %d}})\n", coins)
 	if c.Persona.Addr != "" {
-		fmt.Fprintf(&b, "\tplumbCaller := address(%q)\n\ttesting.IssueCoins(plumbCaller, chain.Coins{{\"ugnot\", 1000000}})\n\ttesting.SetOriginCaller(plumbCaller)\n", c.Persona.Addr)
+		fmt.Fprintf(&b, "\tplumbCaller := address(%q)\n\ttesting.IssueCoins(plumbCaller, chain.Coins{{\"ugnot\", %d}})\n\ttesting.SetOriginCaller(plumbCaller)\n", c.Persona.Addr, CallerCoins)
 	} else {
 		b.WriteString("\tplumbCaller := address(\"\")\n")
 	}
-
 	if c.Send > 0 {
 		fmt.Fprintf(&b, "\ttesting.IssueCoins(plumbRealm, chain.Coins{{\"ugnot\", %d}})\n\ttesting.SetOriginSend(chain.Coins{{\"ugnot\", %d}})\n", c.Send, c.Send)
 	}
-	if c.Persona.Realm != "" {
+	call := fmt.Sprintf("target.%s(%s)", c.Func, strings.Join(append([]string{st.crossArg}, c.Args...), ", "))
+	var rets []string
+	switch {
+	case c.Persona.Realm != "":
 		fmt.Fprintf(&b, "\tviaRealm(%s)\n", st.crossArg)
-	} else {
-		fmt.Fprintf(&b, "\ttarget.%s(%s)\n", c.Func, strings.Join(append([]string{st.crossArg}, c.Args...), ", "))
+	case len(c.Results) > 0:
+		names := make([]string, len(c.Results))
+		for i := range c.Results {
+			names[i] = fmt.Sprintf("r%d", i)
+		}
+		fmt.Fprintf(&b, "\t%s := %s\n", strings.Join(names, ", "), call)
+		for i, t := range c.Results {
+			switch normType(t) {
+			case "error":
+				rets = append(rets, fmt.Sprintf("\tif r%d != nil {\n\t\tprintln(%q, r%d.Error())\n\t} else {\n\t\tprintln(%q, \"nil\")\n\t}\n", i, marker(nonce, "RET"), i, marker(nonce, "RET")))
+			case "int", "int64", "int32", "int16", "int8", "uint", "uint64", "uint32", "uint16", "uint8", "bool", "string", "address":
+				rets = append(rets, fmt.Sprintf("\tprintln(%q, r%d)\n", marker(nonce, "RET"), i))
+			default:
+				rets = append(rets, fmt.Sprintf("\t_ = r%d\n", i))
+			}
+		}
+	default:
+		fmt.Fprintf(&b, "\t%s\n", call)
 	}
-	b.WriteString("\tprintln(\"PLUMB-REALM\", coins(plumbRealm))\n\tif plumbCaller != address(\"\") {\n\t\tprintln(\"PLUMB-CALLER\", coins(plumbCaller))\n\t}\n}\n")
+	fmt.Fprintf(&b, "\tprintln(%q, coins(plumbRealm))\n\tif plumbCaller != address(\"\") {\n\t\tprintln(%q, coins(plumbCaller))\n\t}\n", marker(nonce, "REALM"), marker(nonce, "CALLER"))
+	b.WriteString(strings.Join(rets, ""))
+	fmt.Fprintf(&b, "\tprintln(%q)\n}\n", marker(nonce, "END"))
 	return b.String()
 }
 
@@ -776,29 +884,41 @@ func fwdCross(st style) string {
 	return "cross(cur)"
 }
 
-func parseOutcome(o *Outcome, src string) {
-	if i := strings.Index(src, "\n// Error:\n"); i >= 0 {
-		msg := strings.TrimSpace(directive(src[i+len("\n// Error:\n"):]))
-		if harnessErrRe.MatchString(msg) {
-			// The generated file itself failed, not the realm.
-			o.Error = "the generated call did not build: " + clip(msg, 200)
-			return
-		}
-		o.Ran, o.OK = true, false
-		o.Error = msg
-		return
-	}
-	if i := strings.Index(src, "\n// Output:\n"); i >= 0 {
+// parseOutcome reads what one call did from the file gno test rewrote. A
+// call went through only when plumb's own end line, with this run's nonce,
+// is in the output: the code under review can print anything, including
+// "Error:" lines, but not the nonce.
+func parseOutcome(o *Outcome, src, nonce string) {
+	end := "\n// " + marker(nonce, "END") + "\n"
+	if strings.Contains(src+"\n", end) {
 		o.Ran, o.OK = true, true
-		for _, l := range strings.Split(directive(src[i+len("\n// Output:\n"):]), "\n") {
+		var rets []string
+		for _, l := range strings.Split(src, "\n") {
+			l = strings.TrimPrefix(l, "// ")
 			switch {
-			case strings.HasPrefix(l, "PLUMB-REALM "):
-				o.RealmAfter = strings.TrimPrefix(l, "PLUMB-REALM ")
-			case strings.HasPrefix(l, "PLUMB-CALLER "):
-				o.CallerAfter = strings.TrimPrefix(l, "PLUMB-CALLER ")
+			case strings.HasPrefix(l, marker(nonce, "REALM")+" "):
+				o.RealmAfter = strings.TrimPrefix(l, marker(nonce, "REALM")+" ")
+			case strings.HasPrefix(l, marker(nonce, "CALLER")+" "):
+				o.CallerAfter = strings.TrimPrefix(l, marker(nonce, "CALLER")+" ")
+			case strings.HasPrefix(l, marker(nonce, "RET")+" "):
+				rets = append(rets, clip(strings.TrimPrefix(l, marker(nonce, "RET")+" "), 120))
 			}
 		}
+		o.Returns = strings.Join(rets, ", ")
+		return
 	}
+	i := strings.LastIndex(src, "\n// Error:\n")
+	if i < 0 {
+		return
+	}
+	msg := strings.TrimSpace(directive(src[i+len("\n// Error:\n"):]))
+	if strings.HasPrefix(msg, "gno.land/r/plumb/sim/p"+nonce) {
+		// The generated file itself failed, not the realm.
+		o.Error = "the generated call did not build: " + clip(msg, 200)
+		return
+	}
+	o.Ran, o.OK = true, false
+	o.Error = clip(msg, 300)
 }
 
 // directive reads the "// " lines that follow a directive.
@@ -850,6 +970,41 @@ func ugnot(s string) (int64, bool) {
 	}
 	v, err := strconv.ParseInt(m[1], 10, 64)
 	return v, err == nil
+}
+
+// MissingImports lists the packages a version imports, directly or through
+// its imports, that are not in Deps (standard library left out).
+func MissingImports(v *Version) []string {
+	var missing []string
+	check := func(imports map[string]analyze.Loc) {
+		for _, p := range sortedKeys(imports) {
+			if source.IsStdlib(p) || p == v.Path {
+				continue
+			}
+			if _, ok := v.Deps[p]; !ok {
+				missing = append(missing, p)
+			}
+		}
+	}
+	check(v.Shape.Imports)
+	for _, p := range sortedKeys(v.Deps) {
+		check(analyze.Extract(p, v.Deps[p], "").Imports)
+	}
+	sort.Strings(missing)
+	out := missing[:0]
+	for i, m := range missing {
+		if i == 0 || m != missing[i-1] {
+			out = append(out, m)
+		}
+	}
+	return out
+}
+
+func clipList(l []string, n int) []string {
+	if len(l) > n {
+		return append(append([]string{}, l[:n]...), fmt.Sprintf("and %d more", len(l)-n))
+	}
+	return l
 }
 
 func sortedKeys[V any](m map[string]V) []string {

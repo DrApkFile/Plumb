@@ -96,6 +96,8 @@ func Compare(old, nw *Side, ov, nv *Version) []Diff {
 			add(n.Call.Func, "pays-differently", sev, fmt.Sprintf("%s: the realm kept %s before and %s now", who, orNone(o.RealmAfter), orNone(n.RealmAfter)))
 		case o.OK && n.OK && o.CallerAfter != n.CallerAfter:
 			add(n.Call.Func, "pays-differently", analyze.Medium, fmt.Sprintf("%s: the caller ended with %s before and %s now", who, orNone(o.CallerAfter), orNone(n.CallerAfter)))
+		case o.OK && n.OK && o.Returns != n.Returns:
+			add(n.Call.Func, "returns-differently", analyze.Low, fmt.Sprintf("%s: returned %s before and %s now", who, orNone(o.Returns), orNone(n.Returns)))
 		}
 	}
 	var out []Diff
@@ -116,6 +118,9 @@ func Compare(old, nw *Side, ov, nv *Version) []Diff {
 			d.Detail = "In the simulation, " + ex + ". Check the amounts."
 		case "new-pays":
 			d.Title = "New function pays a caller with no role: " + fn
+			d.Detail = "In the simulation, " + ex + "."
+		case "returns-differently":
+			d.Title = "Returns something different: " + fn
 			d.Detail = "In the simulation, " + ex + "."
 		case "new-open":
 			d.Title = "New function anyone can call: " + fn
