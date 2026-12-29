@@ -13,8 +13,13 @@ prints:
 
 1. **What to read first:** the changes that affect who can do what and where
    money goes, ranked high, medium or low.
-2. **The file list:** what was added, removed or changed.
-3. **The full line diff** of every changed file.
+2. **On chain now:** for a realm read from the chain, the coins it holds and
+   the current values of who is in charge, fees, limits and pause switches.
+3. **Simulation** (with `-simulate`): both versions run in a local Gno VM with
+   the same calls from several callers, and plumb lists what behaves
+   differently.
+4. **The file list:** what was added, removed or changed.
+5. **The full line diff** of every changed file.
 
 ```
 $ plumb testdata/vault/v1 testdata/vault/v2
@@ -36,10 +41,11 @@ What to read first: 4 high, 5 medium, 1 low
   ...
 ```
 
-The sample realms are in `testdata/vault`. Point it at chain paths and the
-header also shows who deployed each version.
+The sample realms are in `testdata/vault` and `testdata/simvault`. Point it at
+chain paths and the header also shows who deployed each version.
 
 It only reads. It never signs, sends or holds anything, and it needs no key.
+The simulation runs on your machine, with coins that exist only in the test.
 
 ## Install
 
@@ -78,6 +84,9 @@ plumb -format markdown -summary r/me/app/v1 ./app > review.md
 
 # machine-readable
 plumb -format json r/me/app/v1 r/me/app/v2 | jq '.findings[] | select(.severity=="high")'
+
+# also run both versions with generated calls (needs the gno command)
+plumb -simulate r/me/app/v1 ./app
 ```
 
 Each of `OLD` and `NEW` is a local directory, or a package path on chain. A
@@ -98,6 +107,12 @@ link's host and the node differ.
 | `-color` | `auto` | `auto`, `always` or `never` (`NO_COLOR` is respected) |
 | `-domain` | `gno.land` | chain domain for short paths |
 | `-timeout` | `60s` | time limit for reading from the node |
+| `-state` | on | for realms read from the chain, show coins held and current values of who is in charge, fees, limits and pause switches (read-only queries) |
+| `-deps` | `auto` | read imported packages to follow checks and payments into them: `auto` (a local package tree, or the node when a version is on chain), `node`, `off`, or a folder laid out like gno's `examples/` |
+| `-simulate` | off | run both versions in a local Gno VM and compare what they do |
+| `-gno` | `gno` on `PATH` | the gno command `-simulate` uses; take the version that matches the chain |
+| `-sim-calls` | `300` | most generated calls per version |
+| `-sim-keep` | | keep the simulation's work folder (must be new or empty) to read the generated tests |
 
 Exit codes: `0` done, `3` findings at or above `-fail-on`, `2` bad arguments,
 `1` any other error.
@@ -123,9 +138,9 @@ Findings come from comparing the two versions' code, not from running it.
 | PL02 | low | A function callers use was removed or unexported. |
 | PL03 | low | Signature changed (parameter names are ignored), or a read-only function stopped or started taking `cur realm`. |
 | PL04 | high | A function that changes state or moves funds stopped taking `cur realm`, or an exported function now writes the realm's state without it ([gnolang/gno#6654](https://github.com/gnolang/gno/issues/6654), gap 1). |
-| PL05 | high / medium | An entry point newly reaches a coin call (`SendCoins`, `IssueCoin`, `RemoveCoin`, a sending banker, or a coin function taken as a value), now pays through a helper it did not call before, has more payment sites than before, newly moves or approves tokens (`Transfer`, `TransferFrom`, `Mint`, `Burn`, `Approve`, `IncreaseAllowance`), or newly calls a function in another package whose name reads as paying (medium). |
-| PL06 | high / medium / low | Checks that refuse calls, compared as conditions, not names: an `if` that panics or returns an error, or an `assert…`/`require…`/`WithPermission`/authz call, followed into the package's own helpers. High when no check on the caller is left, when a check on the caller changed (for example `!=` became `==`), or when a helper stops checking the caller. Medium when another check changed or was removed from the function's own body with nothing in its place. Low when checks were rewritten or vanished from a helper (often moved to a package plumb cannot follow). |
-| PL07 | medium / low | New import. Medium for another realm, or for `unsafe` when the old version did not read the caller at all. |
+| PL05 | high / medium | An entry point newly reaches a coin call (`SendCoins`, `IssueCoin`, `RemoveCoin`, a sending banker, or a coin function taken as a value), now pays through a helper it did not call before, has more payment sites than before, newly moves or approves tokens (`Transfer`, `TransferFrom`, `Mint`, `Burn`, `Approve`, `IncreaseAllowance`), here or inside an imported package plumb read, or newly calls a function in an unread package whose name reads as paying (medium). |
+| PL06 | high / medium / low | Checks that refuse calls, compared as conditions, not names: an `if` that panics or returns an error, or an `assert…`/`require…`/`WithPermission`/authz call, followed into the package's own helpers and one level into imported packages plumb read. The caller is followed through locals and helper parameters, so `who := caller; gate(who)` counts. High when no check on the caller is left, when a check on the caller changed (for example `!=` became `==`), when it now runs only under a new condition (an outer `if`, a `switch` case or an early `return`; a condition on the time or block height is called out), when it was replaced by a check that does not read the caller (`if owner == ""`), or when a helper stops checking the caller. Medium when the check moved into another package, into a call plumb could not read, or when a call into an unread package that was given the caller disappears from code that pays or writes state. Low when it was rewritten on the same holder, renamed (`AssertOwned` → `AssertOwnedBy`), or swapped for gno's own caller-kind check. |
+| PL07 | high / medium / low | New import. High when an import is swapped for a different package used under the same name (another publisher or path, also through an alias), so the code reads the same. Medium for another realm, for `unsafe` when the old version did not read the caller, and for a new version of a package that code moving funds uses, when its numbers or maths changed (both versions read) or it could not be read. |
 | PL08 | high / medium / low | A `g1…` address appears in the code (string literals, not comments) that was not there before. Low when it only appears in page text built by `Render` or `render…` helpers. |
 | PL09 | high / medium / low | A constant or starting value changed. High for variables that decide who is in charge (owner, admin, treasury…), medium for names like fee, rate, cap, limit, delay. |
 | PL10 | medium | Realm state handed out: a new exported pointer or map variable, or a function that newly returns a pointer or map. |
@@ -133,48 +148,105 @@ Findings come from comparing the two versions' code, not from running it.
 | PL12 | medium / low | The `gno` language version in `gnomod.toml` changed; medium when it went down. |
 | PL13 | info | A file the Go parser could not read (for example newer Gno syntax) was read with a simpler scanner; its findings say "approximate". |
 | PL14 | high | New invisible or text-direction characters in source ("Trojan Source"), compared line by line. |
-| PL15 | medium | The new version was deployed by a different address than the old one (from the chain's `gnomod.toml`). |
+| PL15 | medium | The new version was deployed by a different address than the old one (from the chain's `gnomod.toml`; a local folder's own claim is ignored). |
 | PL16 | high / medium | Who is in charge is set differently: an assignment to an owner, admin, treasury, operator or similar variable that is new or has a new value, including in any `init` function of any file. |
 | PL17 | medium | A function that checks or writes now identifies the caller with `OriginCaller` (the signer), which a malicious realm in between can ride on. |
+| PL18 | high / medium / low | Numbers, coin names or operators changed inside a function that moves funds, or that sets a fee, limit or who is in charge: `1%` became `10%`, `+` became `-`, `ugnot` became another coin. Numbers in error messages, check conditions (compared as checks) and loop bounds where no money moves are left out. |
+| PL19 | high / medium | A new method on a stored type changes the value it is called on without taking `cur realm` (it runs with this realm's authority). High when values of that type are handed out (an exported variable, or a function that returns one), so another realm can call it. |
+| PL20 | high | Read from the chain: the value that decides who is in charge differs between the two live versions. |
+| PL21 | high / medium / low | From `-simulate`: a caller who was refused before now goes through (high for a stranger or another realm, and it says how many coins moved), a caller allowed before is refused now, the same call moves a different amount, a new function pays or is open to anyone, or a call returns something different. Medium when a simulation was asked for but could not run. |
 
 Test files never produce findings, except PL14 when hidden characters appear in them.
 
+"Who is in charge" is learned from how a variable is used, not only from its
+name: a variable compared with the caller, given to a check together with the
+caller, or paid by `SendCoins`, counts, whatever it is called.
+
+## On chain now
+
+For a realm read from the chain, plumb asks the node a few read-only questions
+(`vm/qeval` for plain package variables, `bank/balances` for the realm's
+address) and shows the answers beside the diff: the coins each version holds,
+and the current owner, admin, treasury, fee, limit and pause values. When the
+two live versions disagree on who is in charge, that is PL20. Values longer
+than 2 KiB are cut. Turn it off with `-state=false`.
+
+## Simulation
+
+With `-simulate`, plumb copies each version into a throwaway folder, writes
+Gno tests that call every exported crossing function, and runs them with your
+`gno test`, offline:
+
+- **Callers:** the deployer, the admin from the chain's live value (or the
+  code's starting value), a stranger, and another realm calling through.
+- **Arguments:** typical, zero, large, negative, one and a million for numbers;
+  the caller's own address, someone else's and an empty one for addresses;
+  plus up to three strings and numbers that the code's own checks compare
+  against (`memo != "migration"`).
+- **Two-step calls:** after the single calls, plumb tries each function again
+  right after the deployer called it (set-once checks such as `InitOwner`),
+  and each call a stranger was refused right after each call a stranger was
+  allowed (join, then withdraw).
+- **State:** both versions start with the same coins. Plain values (owner,
+  fee, pause switch) are copied from the chain where it was read; a version
+  that is not deployed yet starts from the old version's values, except those
+  its own `init` sets.
+
+It then compares, call by call, who got through, how many coins moved and
+what was returned, and reports the differences as PL21. A failed run is a
+medium finding, so it never looks like a clean result.
+
 ## How well it works
 
-Measured on December 28, 2026, before any public release:
+Measured on December 29, 2026, before any public release, with the code as
+it is in this repository:
 
-- **Real history.** plumb ran on 709 real before/after pairs: every commit since June 2025 that changed realm code in gno's own `examples/`. Every truly new admin or money function in that history (9 of 9) was flagged at medium or high. Medium-or-high findings came up on 85 of the 709 pairs (138 findings in all). In a random sample of 45 of them, 40 were changes a reviewer should read. The other 5 were noise: refactors that moved a check out of view, and data-structure swaps.
-- **Planted edits.** Known risky edits were planted in each of the 67 current example realms: a removed access check, a new payment, a function that stops crossing, a new admin function, a new address, a new realm import, an exported map, a callback parameter, hidden characters and a changed constant. Every kind was caught in 95 to 100 percent of the realms where it applied. Harmless edits (renamed locals, reordered functions, edited comments) gave no findings at all in 168 tries.
-- **Independent review.** A separate reviewer wrote 23 attack cases meant to slip past it. plumb now flags 22 of them at medium or high. The one it still misses is described under Limits.
+- **Real history.** plumb ran on 709 real before/after pairs: every commit since June 2025 that changed realm code in gno's own `examples/`. Every truly new admin or money function in that history (9 of 9) was flagged at medium or high. Medium-or-high findings came up on 106 of the 709 pairs (225 findings, with imported packages read). In a random sample of 45 of them, 42 were changes a reviewer should read: admin addresses replaced, permission systems reworked, checks that now skip some callers. The other 3 were an equivalent rewrite of a condition, a number change in page text, and a routine package version move.
+- **Planted edits.** Known risky edits were planted in each of the 67 current example realms: a removed access check, a new payment, a function that stops crossing, a new admin function, a new address, a new realm import, an exported map, a callback parameter, hidden characters, a changed constant, changed maths, a new setter and a method that writes stored data. Every kind was caught in 87 to 100 percent of the realms where it applied (the misses are numbers inside messages, left out on purpose). Harmless edits (renamed locals, reordered functions, edited comments) raised nothing above low in any of 168 tries.
+- **Independent reviews.** Three separate reviews wrote 66 attack cases meant to slip past it, from removed checks to look-alike imports, checks hidden under a new condition, a time bomb, and forged simulation output. plumb now flags all of them at medium or high; one needs a node to run. Twelve harmless refactors written by the reviewers to cause false alarms raise nothing above low.
+- **Simulation.** The simulator alone, on planted edits in up to 10 example realms per kind: a new open payout 10 of 10, an existing function that now pays the caller 7 of 10, a removed check 6 of 10, a new setter 3 of 4, and a new method that writes stored data 0 of 10 (it only calls a realm's top-level functions; PL19 catches those). Every realm built, and harmless edits gave no simulation finding in 30 runs. It also catches checks that only matter on a second call, which the code comparison sees only as a low or medium "check removed".
 
 ## Limits, plainly
 
 - **A finding is a place to read, not a verdict.** A clean result means none of
-  these patterns changed, not that the new version is safe. Read the diff, and
-  get a real audit for anything that holds funds.
-- **It reads code; it does not run it.** Logic inside function bodies is compared
-  only where it is a check that refuses calls, a payment, or an assignment to
-  who is in charge. A changed amount, formula or denomination elsewhere in a
-  body is only in the diff.
-- **It follows helpers inside the package, not into other packages.** Calls
-  through a struct field (`a.b.M()`) are not followed either. A payment or a
-  check that lives in another package is reported only by name (PL05 medium,
-  PL06 low), or not at all.
-- **Names still matter to some rules.** PL01's admin names, PL09's policy names,
-  PL16's in-charge names and the identity words in PL06 can miss a realm that
-  names things unusually, and can raise a false alarm on an ordinary name.
-- **Missed in testing:** a new non-crossing method on a stored type that changes
-  that type's fields is reported only as a low "new function". Whether another
-  realm can use it depends on Gno's write rules between realms.
-- **It trusts the node you point it at.** The code you see is whatever that node
-  returns. Use a node you trust, over `https`. plumb warns about plain `http` to
-  anything but your own machine, never follows redirects, and names the node in
-  every report.
-- It cannot see stored state, parameters changed by governance, or what the
-  realms a new version calls into will do.
+  these patterns changed and the simulated calls behaved the same, not that the
+  new version is safe. Read the diff, and get a real audit for anything that
+  holds funds.
+- **Maths is compared, not understood.** A changed number or operator in a body
+  that moves funds is flagged; plumb does not work out what the new amount is.
+  Numbers inside messages are left out on purpose, and loop bounds count only
+  where money moves.
+- **Imports are followed one level, 40 packages at most.** A check or payment
+  two packages away is reported only by name, or not at all. Calls through a
+  struct field (`a.b.M()`) are not followed.
+- **Names still matter to some rules.** PL01's admin names, PL09's policy names
+  and the check-call names in PL06 can miss a realm that names things unusually,
+  and can raise a false alarm on an ordinary name. Who is in charge is learned
+  from use first, so this matters less than it did.
+- **The simulation is a test, not the chain.** It runs in `gno test`: the chain
+  id is `dev`, the time and block height are fixed, there is no gas and no
+  storage deposit, coins are issued from nothing, and `init` runs as the
+  default account. So a check that depends on the date or height (a time bomb)
+  is not seen there, only by PL06. Arguments come from a fixed list plus the
+  code's own literals; each run starts from a fresh realm, with at most one
+  call before the one under test; only `ugnot` is measured; at most two admin
+  values are tried; and only plain values are copied from the chain, not maps,
+  trees or structs. A function whose signature changed cannot be compared call
+  by call.
+- **It trusts the node you point it at.** The code and values you see are
+  whatever that node returns. Use a node you trust, over `https`. plumb warns
+  about plain `http` to anything but your own machine, never follows redirects,
+  and names the node in every report. The simulation runs offline, with
+  imports read from the node or your folder, and refuses to run when one is
+  missing.
+- It cannot see parameters changed by governance, or what the realms a new
+  version calls into will do with their own state.
 
 Text output escapes control and hidden characters, and file names that contain
-them are refused, so a hostile package cannot rewrite your terminal. Markdown
+them, and symbolic links in a local folder, are refused, so a hostile package
+cannot rewrite your terminal or read files outside its folder. The simulation's
+own output lines carry a random marker per run, so the code under test cannot
+fake a result. Markdown
 output escapes tables, HTML, links, `@`-mentions and `#`-references. Packages
 over 32 MiB in total, files over 2 MiB, more than 500 files and node answers
 over 8 MiB are refused. Very large rewrites fall back to a whole-file diff
@@ -188,6 +260,8 @@ go test ./...
 PLUMB_CORPUS=/path/to/gno/examples go test -run Corpus -v ./internal/analyze/
 # and against a real node, e.g. `gnoland start -lazy`
 PLUMB_LIVE_RPC=http://127.0.0.1:26657 go test -run Live ./cmd/plumb/
+# and run the simulator with a real gno command
+PLUMB_GNO=$(which gno) PLUMB_GNOROOT=/path/to/gno go test -run RunWithGno ./internal/sim/
 ```
 
 The line diff is a dependency-free Myers implementation, checked against a
