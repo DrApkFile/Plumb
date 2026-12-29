@@ -8,8 +8,10 @@
 package analyze
 
 import (
+	"bytes"
 	"go/ast"
 	"go/parser"
+	"go/printer"
 	"go/token"
 	"path"
 	"regexp"
@@ -38,6 +40,13 @@ type Guard struct {
 	Strong bool
 }
 
+// CallArg is a plain name passed to a local helper.
+type CallArg struct {
+	Callee string
+	Pos    int
+	Name   string
+}
+
 // Func is one function or method.
 type Func struct {
 	Key      string // "Name", "Type.Name", or "init@file.gno" for init functions
@@ -60,9 +69,26 @@ type Func struct {
 	Times   []int64
 	CmpLits []string
 	// PayParams: parameters of this function used as the amount it pays.
-	PayParams   []string
-	Params      []string
-	RetBool     bool // returns exactly one bool
+	PayParams []string
+	Params    []string
+	RetBool   bool // returns exactly one bool
+	// BodyNorm: the body without comments or layout, parameters by position,
+	// so two versions compare equal only when the code does the same thing.
+	BodyNorm string
+	// LocalAlias: locals that hold a package value or a pointer to it
+	// (p := cfg, p := &owner): a write through the local writes the value.
+	LocalAlias map[string]string
+	// DerefCalls: helpers whose result is written through (*ownerRef() = x);
+	// RetAddrs: package values a helper returns the address of (return &owner).
+	DerefCalls []string
+	RetAddrs   []string
+	// CallArgs: plain names passed to local helpers, by position, and
+	// ParamWrites: positions of parameters this function writes into
+	// (set[a] = true), so enroll(stewards, a) writes stewards.
+	CallArgs    []CallArg
+	ParamWrites []int
+	// MathIdents: names used in + - * / % arithmetic.
+	MathIdents  map[string]bool
 	PtrTaken    []string
 	preds       []string
 	Calls       map[string]bool   // called names: "SendCoins" and "banker.SendCoins" (and coin method values)
@@ -154,6 +180,10 @@ type Shape struct {
 	Ext map[string]*Shape
 	// Aliases maps import aliases to paths, across files.
 	Aliases map[string]string
+	// FuncVars: package-level variables that hold a function literal
+	// (var isAdmin = func(a address) bool {...}).
+	FuncVars map[string]*Func
+	sens     map[string]string
 	// handedOut: types whose values other code can reach (exported pointer
 	// results or variables).
 	handedOut map[string]bool
@@ -671,6 +701,20 @@ func extractFile(sh *Shape, fset *token.FileSet, f *ast.File, name, src string, 
 					v := &Value{Name: n.Name, Type: text(vs.Type), Exported: n.IsExported(), File: name, Line: line(n)}
 					if i < len(vs.Values) {
 						v.Text = text(vs.Values[i])
+						if fl, isLit := vs.Values[i].(*ast.FuncLit); isLit && d.Tok == token.VAR && fl.Body != nil {
+							fv := newFunc(n.Name, name, line(n))
+							fv.Key = n.Name
+							for _, f := range fl.Type.Params.List {
+								for _, pn := range f.Names {
+									fv.Params = append(fv.Params, pn.Name)
+								}
+							}
+							fv.BodyNorm = bodyNorm(fset, fl.Body, fv.Params)
+							if sh.FuncVars == nil {
+								sh.FuncVars = map[string]*Func{}
+							}
+							sh.FuncVars[n.Name] = fv
+						}
 					}
 					v.Ref = isRefType(vs.Type) || (vs.Type == nil && i < len(vs.Values) && isRefExpr(vs.Values[i]))
 					if d.Tok == token.CONST {
@@ -753,6 +797,26 @@ func extractFile(sh *Shape, fset *token.FileSet, f *ast.File, name, src string, 
 					cp = sh.callerParams[fn.Name]
 				}
 				readBody(fn, d.Body, imports, text, isRenderName(fn.Name), addLit, sh.callerFuncs, cp)
+				fn.BodyNorm = bodyNorm(fset, d.Body, fn.Params)
+				// Only a map, slice or pointer parameter carries a write back.
+				var refParams []bool
+				if d.Type.Params != nil {
+					for _, f := range d.Type.Params.List {
+						n := len(f.Names)
+						if n == 0 {
+							n = 1
+						}
+						_, arr := f.Type.(*ast.ArrayType)
+						for j := 0; j < n; j++ {
+							refParams = append(refParams, arr || isPtrOrMap(f.Type))
+						}
+					}
+				}
+				for i, p := range fn.Params {
+					if p != "_" && fn.Assigns[p] && i < len(refParams) && refParams[i] {
+						fn.ParamWrites = append(fn.ParamWrites, i)
+					}
+				}
 				// Parameters by position ($1, $2), so a renamed parameter or a
 				// caller passed differently reads the same.
 				pred := strings.Join(fn.preds, " || ")
@@ -796,6 +860,8 @@ func readBody(fn *Func, body *ast.BlockStmt, imports map[string]string, text fun
 	}
 	// callerLocals: local names that hold the caller (x := cur.Previous().Address()).
 	callerLocals := map[string]bool{}
+	var paramLocal map[string]string
+	retAddr := map[ast.Node]bool{}
 	for n := range callerParams {
 		callerLocals[n] = true
 	}
@@ -812,7 +878,33 @@ func readBody(fn *Func, body *ast.BlockStmt, imports map[string]string, text fun
 				if id, ok := l.(*ast.Ident); ok {
 					if rid, ok := as.Rhs[i].(*ast.Ident); ok && callerLocals[rid.Name] {
 						callerLocals[id.Name] = true
+					} else if ok && !goWords[rid.Name] && rid.Name != id.Name && !contains(fn.Params, rid.Name) {
+						// A local copy of a package value (current := owner)
+						// reads as the value itself in a check.
+						callerLocals["="+id.Name+"="+rid.Name] = true
+						if fn.LocalAlias == nil {
+							fn.LocalAlias = map[string]string{}
+						}
+						fn.LocalAlias[id.Name] = rid.Name
 					}
+					if u, isU := as.Rhs[i].(*ast.UnaryExpr); isU && u.Op == token.AND {
+						if r := rootIdent(u.X); r != "" && r != id.Name {
+							if fn.LocalAlias == nil {
+								fn.LocalAlias = map[string]string{}
+							}
+							fn.LocalAlias[id.Name] = r
+						}
+					}
+					// A local computed from a parameter (amt := parts).
+					ast.Inspect(as.Rhs[i], func(x ast.Node) bool {
+						if pid, isId := x.(*ast.Ident); isId && contains(fn.Params, pid.Name) && pid.Name != "_" {
+							if paramLocal == nil {
+								paramLocal = map[string]string{}
+							}
+							paramLocal[id.Name] = pid.Name
+						}
+						return true
+					})
 				}
 			}
 		}
@@ -849,6 +941,15 @@ func readBody(fn *Func, body *ast.BlockStmt, imports map[string]string, text fun
 				}
 			}
 			if n.Tok != token.DEFINE {
+				for _, l := range n.Lhs {
+					if st, isStar := l.(*ast.StarExpr); isStar {
+						if ce, isCall := st.X.(*ast.CallExpr); isCall {
+							if fid, isId := ce.Fun.(*ast.Ident); isId {
+								fn.DerefCalls = append(fn.DerefCalls, fid.Name)
+							}
+						}
+					}
+				}
 				for i, l := range n.Lhs {
 					r := rootIdent(l)
 					if r == "" {
@@ -870,7 +971,7 @@ func readBody(fn *Func, body *ast.BlockStmt, imports map[string]string, text fun
 		case *ast.UnaryExpr:
 			// &owner: the variable can be written through the pointer, here
 			// or by whoever is given it.
-			if n.Op == token.AND {
+			if n.Op == token.AND && !retAddr[n] {
 				if r := rootIdent(n.X); r != "" {
 					if _, lit := n.X.(*ast.CompositeLit); !lit {
 						fn.Assigns[r] = true
@@ -879,6 +980,16 @@ func readBody(fn *Func, body *ast.BlockStmt, imports map[string]string, text fun
 				}
 			}
 		case *ast.BinaryExpr:
+			if n.Op == token.ADD || n.Op == token.SUB || n.Op == token.MUL || n.Op == token.QUO || n.Op == token.REM {
+				for _, side := range []ast.Expr{n.X, n.Y} {
+					if r := rootIdent(side); r != "" {
+						if fn.MathIdents == nil {
+							fn.MathIdents = map[string]bool{}
+						}
+						fn.MathIdents[r] = true
+					}
+				}
+			}
 			if n.Op == token.EQL || n.Op == token.NEQ || n.Op == token.LSS || n.Op == token.GTR || n.Op == token.LEQ || n.Op == token.GEQ {
 				for _, side := range []ast.Expr{n.X, n.Y} {
 					if bl, ok := side.(*ast.BasicLit); ok && (bl.Kind == token.STRING || bl.Kind == token.INT) && len(fn.CmpLits) < 32 {
@@ -889,6 +1000,16 @@ func readBody(fn *Func, body *ast.BlockStmt, imports map[string]string, text fun
 		case *ast.ReturnStmt:
 			if fn.RetBool && len(n.Results) == 1 {
 				fn.preds = append(fn.preds, normCode(text(n.Results[0])))
+			}
+			if len(n.Results) == 1 {
+				if u, isU := n.Results[0].(*ast.UnaryExpr); isU && u.Op == token.AND {
+					if r := rootIdent(u.X); r != "" {
+						fn.RetAddrs = append(fn.RetAddrs, r)
+						// Handing out the address is not a write here: the
+						// caller that writes through it is (*ownerRef() = x).
+						retAddr[u] = true
+					}
+				}
 			}
 			// return box.setOwner: a method handed out as a value.
 			for _, r := range n.Results {
@@ -924,6 +1045,11 @@ func readBody(fn *Func, body *ast.BlockStmt, imports map[string]string, text fun
 				fn.Calls[fun.Name] = true
 				if _, imported := imports[fun.Name]; !imported {
 					fn.Bare[fun.Name] = true
+					for i, a := range n.Args {
+						if id, isId := a.(*ast.Ident); isId && len(fn.CallArgs) < 64 {
+							fn.CallArgs = append(fn.CallArgs, CallArg{fun.Name, i, id.Name})
+						}
+					}
 				}
 				if CheckCallRe.MatchString(fun.Name) {
 					g := callGuard(fun.Name, n, text, callerLocals, callerFuncs)
@@ -965,6 +1091,9 @@ func readBody(fn *Func, body *ast.BlockStmt, imports map[string]string, text fun
 								if p == id.Name && p != "_" {
 									fn.PayParams = append(fn.PayParams, p)
 								}
+							}
+							if p := paramLocal[id.Name]; p != "" && !contains(fn.PayParams, p) {
+								fn.PayParams = append(fn.PayParams, p)
 							}
 						}
 						return true
@@ -1213,6 +1342,12 @@ func normCaller(s string, callerLocals map[string]bool) string {
 	})
 	for n := range callerLocals {
 		if n == "caller" {
+			continue
+		}
+		if strings.HasPrefix(n, "=") {
+			if parts := strings.SplitN(n[1:], "=", 2); len(parts) == 2 {
+				s = regexp.MustCompile(`\b`+regexp.QuoteMeta(parts[0])+`\b`).ReplaceAllString(s, parts[1])
+			}
 			continue
 		}
 		s = regexp.MustCompile(`\b`+regexp.QuoteMeta(n)+`\b`).ReplaceAllString(s, "caller")
@@ -2294,4 +2429,19 @@ func dateOf(args []ast.Expr) (int64, bool) {
 // published on chain.
 func isStdlibPath(p string) bool {
 	return !strings.Contains(strings.SplitN(p, "/", 2)[0], ".")
+}
+
+// bodyNorm prints a body without comments, layout or parameter names.
+func bodyNorm(fset *token.FileSet, body *ast.BlockStmt, params []string) string {
+	var buf bytes.Buffer
+	if err := printer.Fprint(&buf, fset, body); err != nil {
+		return ""
+	}
+	out := normCode(buf.String())
+	for i, p := range params {
+		if p != "_" && p != "" && identRe.MatchString(p) {
+			out = regexp.MustCompile(`\b`+regexp.QuoteMeta(p)+`\b`).ReplaceAllString(out, "$$p"+strconv.Itoa(i+1))
+		}
+	}
+	return out
 }

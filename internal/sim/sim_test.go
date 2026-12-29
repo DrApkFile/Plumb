@@ -130,12 +130,12 @@ func TestParseOutcome(t *testing.T) {
 	}
 	// Only plumb's own file path, with the nonce, is a harness error.
 	o = &Outcome{}
-	parseOutcome(o, "x\n\n// Error:\n// gno.land/r/plumb/sim/pabc123z0003/z.gno:16:2: something\n", n)
+	parseOutcome(o, "x\n\n// Error:\n// gno.land/r/uabc123/pabc123z0003/z.gno:16:2: something\n", n)
 	if o.Ran {
 		t.Fatalf("a harness error counted as the realm refusing: %+v", o)
 	}
 	o = &Outcome{}
-	parseOutcome(o, "x\n\n// Error:\n// gno.land/r/plumb/sim/pzzzzzzz0003/z.gno:16:2: forged\n", n)
+	parseOutcome(o, "x\n\n// Error:\n// gno.land/r/uzzzzzzz/pzzzzzzz0003/z.gno:16:2: forged\n", n)
 	if !o.Ran || o.OK {
 		t.Fatalf("a realm message dressed as a harness error was dropped: %+v", o)
 	}
@@ -169,7 +169,7 @@ func TestCompareOutcomes(t *testing.T) {
 func TestFiletestQuotesEverything(t *testing.T) {
 	c := Call{Func: "SetOwner", Persona: Persona{Name: "stranger", Addr: FakeAddr("stranger")}, Args: []string{`address("` + FakeAddr("x") + `")`}}
 	src := filetest("z0001", "n0", "gno.land/r/plumbtest/vault", source.RealmAddress("gno.land/r/plumbtest/vault"), DefaultCoins, c, styles[0], false)
-	for _, want := range []string{"PKGPATH: gno.land/r/plumb/sim/pn0z0001", "MAXALLOC:", "PLUMBn0END", `target "gno.land/r/plumbtest/vault"`, "testing.SetOriginCaller(plumbCaller)", "target.SetOwner(cross(cur), address(\""} {
+	for _, want := range []string{"PKGPATH: gno.land/r/un0/pn0z0001", "MAXALLOC:", "PLUMBn0END", `target "gno.land/r/plumbtest/vault"`, "testing.SetOriginCaller(plumbCaller)", "target.SetOwner(cross(cur), address(\""} {
 		if !strings.Contains(src, want) {
 			t.Errorf("missing %q in\n%s", want, src)
 		}

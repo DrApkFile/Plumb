@@ -253,7 +253,7 @@ var (
 // FakeAddr is a valid address made from a label, for callers that hold no
 // keys anywhere.
 func FakeAddr(label string) string {
-	sum := sha256.Sum256([]byte("plumb-sim:" + label))
+	sum := sha256.Sum256([]byte("plumb-sim:" + addrSalt + label))
 	return source.Bech32("g", sum[:20])
 }
 
@@ -1168,13 +1168,14 @@ func Run(ctx context.Context, cfg Config, old, nw *Version) (*Result, error) {
 		}
 	}
 	old.Coins, nw.Coins = common, common
-	personas := Personas(old, nw)
-	res := &Result{Personas: personas, Gno: cfg.Gno}
 	nb := make([]byte, 5)
 	if _, err := rand.Read(nb); err != nil {
 		return nil, err
 	}
 	cfg.Nonce = hex.EncodeToString(nb)
+	addrSalt = cfg.Nonce
+	personas := Personas(old, nw)
+	res := &Result{Personas: personas, Gno: cfg.Gno}
 	for _, v := range []*Version{old, nw} {
 		if missing := MissingImports(v); len(missing) > 0 {
 			return nil, fmt.Errorf("the %s version imports packages plumb could not read (%s); the simulation runs offline, so pass -deps node or a package tree that holds them", v.Label, strings.Join(clipList(missing, 4), ", "))
@@ -1391,6 +1392,10 @@ func runVersion(ctx context.Context, cfg Config, ws string, v *Version, calls []
 			side.BuildErr = "the run was stopped: " + ctx.Err().Error()
 			break
 		}
+		if err == errRunTimeout {
+			side.BuildErr = err.Error()
+			break
+		}
 		bad := typeErrFiles(out, cfg.Nonce)
 		if len(bad) == 0 {
 			break
@@ -1411,7 +1416,7 @@ func runVersion(ctx context.Context, cfg Config, ws string, v *Version, calls []
 		switch {
 		case rerr != nil:
 			o.Error = "could not read the run's result"
-		case len(b) > 1<<20:
+		case len(b) > 32<<20:
 			o.Error = "the run's result was too large"
 		default:
 			parseOutcome(o, string(b), cfg.Nonce)
@@ -1484,7 +1489,27 @@ func runGno(ctx context.Context, cfg Config, ws string) (string, error) {
 	if len(out) > 1<<20 {
 		out = out[:1<<20]
 	}
+	if c.Err() != nil && ctx.Err() == nil {
+		return out, errRunTimeout
+	}
 	return out, err
+}
+
+// userRealm makes the current caller a plain user account, the same way for
+// every caller and every run (without it the deployer reads as the test's own
+// code).
+const userRealm = "\t{\n\t\tplumbC := testing.GetContext()\n\t\tplumbC.CurrentRealm = testing.NewUserRealm(plumbC.OriginCaller)\n\t\ttesting.SetContext(plumbC)\n\t}\n"
+
+var errRunTimeout = errors.New("the simulation took longer than its time limit")
+
+// addrSalt makes the made-up callers' addresses differ from run to run, so a
+// realm cannot recognise the simulation by a fixed address.
+var addrSalt string
+
+// testPkgPath is where a run's test file lives: random per run, so a realm
+// cannot recognise the simulation by a fixed path.
+func testPkgPath(nonce, pkg string) string {
+	return "gno.land/r/" + "u" + nonce + "/" + pkg
 }
 
 func writeWorkspace(ws, nonce string, v *Version, side *Side) error {
@@ -1673,7 +1698,7 @@ func filetest(id, nonce, pkgPath, realmAddr string, coins int64, c Call, st styl
 			timeImport += fmt.Sprintf("\t%s %q\n", a, extra[a])
 		}
 	}
-	fmt.Fprintf(&b, "// PKGPATH: gno.land/r/plumb/sim/%s\n// MAXALLOC: %d\n\npackage %s\n\nimport (\n\t\"chain\"\n\t\"chain/banker\"\n\t\"testing\"\n%s\n\t%s %q\n)\n\n", pkg, MaxAlloc, pkg, timeImport, alias, pkgPath)
+	fmt.Fprintf(&b, "// PKGPATH: %s\n// MAXALLOC: %d\n\npackage %s\n\nimport (\n\t\"chain\"\n\t\"chain/banker\"\n\t\"testing\"\n%s\n\t%s %q\n)\n\n", testPkgPath(nonce, pkg), MaxAlloc, pkg, timeImport, alias, pkgPath)
 	fmt.Fprintf(&b, "func coins(a address) string { return %s }\n\n", fmt.Sprintf(st.coins, "a"))
 	if c.Persona.Realm != "" && !probe {
 		fmt.Fprintf(&b, "func viaRealm(cur realm) {\n\ttarget.%s(%s)\n}\n\n", c.Func, strings.Join(append([]string{fwdCross(st)}, c.Args...), ", "))
@@ -1717,6 +1742,7 @@ func filetest(id, nonce, pkgPath, realmAddr string, coins int64, c Call, st styl
 		} else if i > 0 && c.Pre[i-1].Send > 0 {
 			b.WriteString("\ttesting.SetOriginSend(chain.Coins{})\n")
 		}
+		b.WriteString(userRealm)
 		pc := fmt.Sprintf("target.%s(%s)", p.Func, strings.Join(append([]string{st.crossArg}, p.Args...), ", "))
 		if len(p.Results) > 0 {
 			blanks := make([]string, len(p.Results))
@@ -1742,6 +1768,9 @@ func filetest(id, nonce, pkgPath, realmAddr string, coins int64, c Call, st styl
 		fmt.Fprintf(&b, "\ttesting.IssueCoins(plumbRealm, chain.Coins{{\"ugnot\", %d}})\n\ttesting.SetOriginSend(chain.Coins{{\"ugnot\", %d}})\n", c.Send, c.Send)
 	} else if n := len(c.Pre); n > 0 && c.Pre[n-1].Send > 0 {
 		b.WriteString("\ttesting.SetOriginSend(chain.Coins{})\n")
+	}
+	if c.Persona.Realm == "" {
+		b.WriteString(userRealm)
 	}
 	call := fmt.Sprintf("target.%s(%s)", c.Func, strings.Join(append([]string{st.crossArg}, c.Args...), ", "))
 	var rets []string
@@ -1809,7 +1838,7 @@ func parseOutcome(o *Outcome, src, nonce string) {
 		return
 	}
 	msg := strings.TrimSpace(directive(src[i+len("\n// Error:\n"):]))
-	if strings.HasPrefix(msg, "gno.land/r/plumb/sim/p"+nonce) {
+	if strings.HasPrefix(msg, testPkgPath(nonce, "p"+nonce)) {
 		// The generated file itself failed, not the realm.
 		o.Error = "the generated call did not build: " + clip(msg, 200)
 		return

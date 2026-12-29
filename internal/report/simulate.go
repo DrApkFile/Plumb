@@ -147,6 +147,15 @@ func Simulate(ctx context.Context, r *Result, oldP, newP *source.Package, deps *
 				for _, d := range res.Diffs {
 					r.Findings = append(r.Findings, analyze.Finding{Severity: d.Severity, Level: d.Severity.String(), Rule: "PL21", Func: d.Func, Title: d.Title, Detail: d.Detail})
 				}
+				// A side that built but whose run was cut short (its time
+				// limit): part of the calls were never compared.
+				for _, sd := range []*sim.Side{res.Old, res.New} {
+					if sd != nil && sd.Built && sd.BuildErr != "" {
+						r.Findings = append(r.Findings, analyze.Finding{Severity: analyze.Medium, Level: "medium", Rule: "PL21",
+							Title: "Simulation stopped early", Detail: "Part of the simulation did not finish (" + firstLineOf(sd.BuildErr) + "), so some calls were never compared. Lower -sim-calls or raise -timeout."})
+						break
+					}
+				}
 				analyze.Sort(r.Findings)
 				r.Counts = map[string]int{}
 				for _, f := range r.Findings {

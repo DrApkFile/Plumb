@@ -69,7 +69,7 @@ Findings are places to read, not verdicts; a clean result does not mean safe.
 func run(args []string, stdout, stderr io.Writer) (code int) {
 	defer func() {
 		if r := recover(); r != nil {
-			fmt.Fprintf(stderr, "%s: internal error, no result was produced: %v\nPlease report this with the two versions you compared.\n", toolName, r)
+			fmt.Fprintf(stderr, "%s: internal error, no result was produced: %s\nPlease report this with the two versions you compared.\n", toolName, report.Safe(fmt.Sprint(r)))
 			code = exitError
 		}
 	}()
@@ -177,12 +177,12 @@ func run(args []string, stdout, stderr io.Writer) (code int) {
 	client := &source.Client{Remote: *remote, Height: *height}
 	oldP, err := client.Load(ctx, pos[0], *domain)
 	if err != nil {
-		fmt.Fprintf(stderr, "%s: old version: %v\n", toolName, err)
+		fmt.Fprintf(stderr, "%s: old version: %s\n", toolName, report.Safe(err.Error()))
 		return exitError
 	}
 	newP, err := client.Load(ctx, pos[1], *domain)
 	if err != nil {
-		fmt.Fprintf(stderr, "%s: new version: %v\n", toolName, err)
+		fmt.Fprintf(stderr, "%s: new version: %s\n", toolName, report.Safe(err.Error()))
 		return exitError
 	}
 
@@ -257,7 +257,7 @@ func run(args []string, stdout, stderr io.Writer) (code int) {
 	switch *format {
 	case "json":
 		if err := report.JSON(stdout, res, *summary); err != nil {
-			fmt.Fprintf(stderr, "%s: %v\n", toolName, err)
+			fmt.Fprintf(stderr, "%s: %s\n", toolName, report.Safe(err.Error()))
 			return exitError
 		}
 	case "markdown", "md":

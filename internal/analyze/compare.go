@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 )
 
@@ -129,9 +130,45 @@ func newWrites(add func(Finding), k string, o, n *Func, oldS, sh *Shape, entry, 
 			}
 			for a := range g.Assigns {
 				w[a] = true
+				// A local that holds the package value (p := cfg) or a
+				// pointer to it (p := &owner).
+				if t := g.LocalAlias[a]; t != "" {
+					if v, pkg := sh.Vars[t]; pkg && (v.Ref || strings.HasPrefix(strings.TrimSpace(v.Text), "&")) {
+						w[t] = true
+					}
+				}
 			}
 			for _, p := range g.PtrTaken {
 				ptr[p] = true
+			}
+			// *ownerRef() = x writes what ownerRef returns the address of.
+			for _, c := range g.DerefCalls {
+				if h := sh.Funcs[c]; h != nil {
+					for _, r := range h.RetAddrs {
+						w[r], ptr[r] = true, true
+					}
+				}
+			}
+			// enroll(stewards, a): a helper that writes into its parameter.
+			for _, ca := range g.CallArgs {
+				if h := sh.Funcs[ca.Callee]; h != nil {
+					for _, i := range h.ParamWrites {
+						if i == ca.Pos {
+							w[ca.Name] = true
+						}
+					}
+				}
+			}
+			// keeper.Assign(x), lim.Resize(n): a method that writes the
+			// value it is called on.
+			for rc := range g.RecvCalls {
+				dot := strings.IndexByte(rc, '.')
+				if dot <= 0 {
+					continue
+				}
+				if methodWrites(sh, rc[:dot], rc[dot+1:]) {
+					w[rc[:dot]] = true
+				}
 			}
 		})
 		return w, ptr
@@ -146,6 +183,12 @@ func newWrites(add func(Finding), k string, o, n *Func, oldS, sh *Shape, entry, 
 			continue
 		}
 		charge, setting := sh.Charge(v), sh.Setting(v)
+		if setting == "" {
+			setting = sensitive(sh)[v]
+		}
+		if charge == "" && sensitive(sh)[v] != "" && strings.HasPrefix(sensitive(sh)[v], "who may call") {
+			charge = sensitive(sh)[v]
+		}
 		named := policyNameRe.MatchString(v) || pauseRe.MatchString(v)
 		if charge == "" && setting == "" && !named {
 			continue
@@ -171,6 +214,8 @@ func newWrites(add func(Finding), k string, o, n *Func, oldS, sh *Shape, entry, 
 		why := setting
 		rule := RuleConstChanged
 		switch {
+		case charge != "" && sh.Charge(v) == "":
+			why, rule = "it decides "+charge, RuleCharge
 		case charge != "":
 			why, rule = "it decides who is in charge ("+chargeText(sh, v)+")", RuleCharge
 		case why == "":
@@ -390,7 +435,6 @@ func guardsDeep(sh *Shape, fn *Func) []Guard {
 			if g.Ext && in != nil && (givenCaller[in.Path+"."+f.Name] || given[f]) && !g.Strong {
 				g.Identity, g.Strong = true, true
 			}
-			g.Text = expandPreds(g.Text, in, 5)
 			out = append(out, g)
 		}
 	})
@@ -410,7 +454,17 @@ var predCallRe = regexp.MustCompile(`\b(?:([A-Za-z_]\w*)\.)?([A-Za-z_]\w*)\(`)
 // owner}), so a check whose helper changed reads differently. depth bounds
 // helpers that call helpers.
 func expandPreds(text string, in *Shape, depth int) string {
-	if in == nil || depth <= 0 || len(text) > 4000 {
+	budget := maxPredExpand
+	return expandPredsB(text, in, depth, &budget)
+}
+
+// maxPredExpand bounds the text one check's expansion may add, across every
+// level: helpers that call each other twice per level would otherwise grow
+// it exponentially.
+const maxPredExpand = 2000
+
+func expandPredsB(text string, in *Shape, depth int, budget *int) string {
+	if in == nil || depth <= 0 || len(text) > 4000 || *budget <= 0 {
 		return text
 	}
 	seen := map[string]bool{}
@@ -427,7 +481,10 @@ func expandPreds(text string, in *Shape, depth int) string {
 				key = m[1] + "." + m[2]
 				if f != nil && f.Pred != "" && !seen[key] {
 					seen[key] = true
-					add = append(add, key+"{"+expandPreds(f.Pred, e, depth-1)+"}")
+					if *budget -= len(f.Pred) + len(key); *budget < 0 {
+						break
+					}
+					add = append(add, key+"{"+expandPredsB(f.Pred, e, depth-1, budget)+"}")
 				}
 				continue
 			}
@@ -436,7 +493,10 @@ func expandPreds(text string, in *Shape, depth int) string {
 			continue
 		}
 		seen[key] = true
-		add = append(add, key+"{"+expandPreds(f.Pred, in, depth-1)+"}")
+		if *budget -= len(f.Pred) + len(key); *budget < 0 {
+			break
+		}
+		add = append(add, key+"{"+expandPredsB(f.Pred, in, depth-1, budget)+"}")
 	}
 	if len(add) == 0 {
 		return text
@@ -541,8 +601,30 @@ func Compare(old, new *Shape) []Finding {
 			Detail: "The Go parser could not read this file (it may use newer Gno syntax), so its functions were found by a simpler scanner. Read it in full."})
 	}
 
+	// Methods of a renamed type pair with their old selves.
+	tr := typeRenames(old, new)
+	renamedTo := map[string]string{}
+	renamedFromKey := map[string]string{}
+	for _, k := range sortedKeys(old.Funcs) {
+		for from, to := range tr {
+			if strings.HasPrefix(k, from) {
+				nk := to + strings.TrimPrefix(k, from)
+				renamedTo[k], renamedFromKey[nk] = nk, k
+			}
+		}
+	}
+	for _, from := range sortedKeys(tr) {
+		add(Finding{Severity: Low, Rule: RuleRemovedEntry, Title: "Type renamed: " + strings.TrimSuffix(from, ".") + " to " + strings.TrimSuffix(tr[from], "."),
+			Detail: "Every method kept the same signature and body. Code outside that names the old type will break."})
+	}
 	for _, k := range unionKeys(old.Funcs, new.Funcs) {
 		o, n := old.Funcs[k], new.Funcs[k]
+		if _, gone := renamedTo[k]; gone && n == nil {
+			continue
+		}
+		if ok := renamedFromKey[k]; ok != "" && o == nil {
+			o = old.Funcs[ok]
+		}
 		switch {
 		case o == nil && n != nil:
 			newFunction(add, realm, k, n, new)
@@ -557,6 +639,8 @@ func Compare(old, new *Shape) []Finding {
 			compareFunc(add, realm, k, o, n, old, new)
 		}
 	}
+
+	helperChanges(add, old, new)
 
 	if realm {
 		compareInits(add, old, new)
@@ -843,11 +927,14 @@ func extMathChanged(old, new *Shape, was, now string) string {
 	}
 	// Compare every number, operator, coin name and constant in the package,
 	// helpers included: a change two calls deep moves amounts just the same.
+	// Functions only one version has are left out: a new String() method no
+	// old code can reach changes no amount the realm moves (a new function the
+	// realm calls changes the realm's own calls, which are compared).
 	bag := func(sh *Shape) (nums, ops, seqs, denoms map[string]int) {
 		nums, ops, seqs, denoms = map[string]int{}, map[string]int{}, map[string]int{}, map[string]int{}
 		for _, k := range sortedKeys(sh.Funcs) {
 			f := sh.Funcs[k]
-			if isRenderName(f.Name) {
+			if isRenderName(f.Name) || f.Name == "String" || oe.Funcs[k] == nil || ne.Funcs[k] == nil {
 				continue
 			}
 			for x, c := range f.Nums {
@@ -1908,17 +1995,37 @@ func aliasQualRe(a, b *Shape) *regexp.Regexp {
 // chargeChanges reports assignments to variables that decide who is in
 // charge (owner, admin, treasury, ...) that are new or set to a new value.
 func chargeChanges(add func(Finding), k string, o, n *Func, sh *Shape, entry bool) {
-	for _, target := range sortedKeys(n.SetVals) {
+	// Writes through a local that holds the value (p := cfg; p.Keeper = x)
+	// count as writes to the value.
+	viaAlias := func(f *Func) map[string]string {
+		m := map[string]string{}
+		if f == nil {
+			return m
+		}
+		for t, v := range f.SetVals {
+			m[t] = v
+			root := t
+			if i := strings.IndexAny(root, ".["); i >= 0 {
+				root = root[:i]
+			}
+			if a := f.LocalAlias[root]; a != "" && root != t {
+				m[a+t[len(root):]] = v
+			}
+		}
+		return m
+	}
+	nSet, oSet := viaAlias(n), viaAlias(o)
+	for _, target := range sortedKeys(nSet) {
 		root := target
 		if i := strings.IndexAny(root, ".["); i >= 0 {
 			root = root[:i]
 		}
-		if _, pkgVar := sh.Vars[root]; !pkgVar || (sh.Charge(root) == "" && !chargeRe.MatchString(target)) {
+		if _, pkgVar := sh.Vars[root]; !pkgVar || (sh.Charge(root) == "" && !chargeRe.MatchString(target) && !strings.HasPrefix(sensitive(sh)[root], "who may call")) {
 			continue
 		}
-		val := n.SetVals[target]
+		val := nSet[target]
 		if o != nil {
-			if ov, had := o.SetVals[target]; had && ov == val {
+			if ov, had := oSet[target]; had && (ov == val || byPosition(ov, o.Params) == byPosition(val, n.Params)) {
 				continue
 			}
 			if renamedFrom(o, sh, target, val) {
@@ -2178,4 +2285,388 @@ func Sort(fs []Finding) {
 		}
 		return fs[i].Title < fs[j].Title
 	})
+}
+
+// helperRef is a function a check calls, wherever it lives.
+type helperRef struct {
+	key string // "isOwner", "Keyring.Has", "acl.Allowed"
+	fn  *Func
+	in  *Shape
+}
+
+var helperCallRe = regexp.MustCompile(`\b(?:([A-Za-z_]\w*)\.)?([A-Za-z_]\w*)\(`)
+
+// resolveHelpers finds the functions a piece of check text calls: local
+// functions and function variables, methods of local types, functions in
+// imported packages, and methods of imported types.
+func resolveHelpers(text string, sh *Shape) []helperRef {
+	var out []helperRef
+	seen := map[string]bool{}
+	addRef := func(r helperRef) {
+		if r.fn != nil && !seen[r.key] {
+			seen[r.key] = true
+			out = append(out, r)
+		}
+	}
+	for _, m := range helperCallRe.FindAllStringSubmatch(text, -1) {
+		recv, name := m[1], m[2]
+		if goWords[name] || name == "panic" || name == "cross" {
+			continue
+		}
+		switch {
+		case recv == "":
+			if f := sh.Funcs[name]; f != nil {
+				addRef(helperRef{name, f, sh})
+			} else if f := sh.FuncVars[name]; f != nil {
+				addRef(helperRef{name, f, sh})
+			}
+		case sh.Aliases[recv] != "":
+			if e := sh.Ext[sh.Aliases[recv]]; e != nil {
+				if f := e.Funcs[name]; f != nil {
+					addRef(helperRef{importName(sh.Aliases[recv]) + "." + name, f, e})
+				}
+			}
+		default:
+			// A method on a value: local types first, then imported ones.
+			found := false
+			for _, k := range sortedKeys(sh.Funcs) {
+				f := sh.Funcs[k]
+				if f.Recv != "" && f.Name == name {
+					addRef(helperRef{k, f, sh})
+					found = true
+				}
+			}
+			if !found {
+				for _, p := range sortedKeys(sh.Ext) {
+					e := sh.Ext[p]
+					for _, k := range sortedKeys(e.Funcs) {
+						if f := e.Funcs[k]; f.Recv != "" && f.Name == name {
+							addRef(helperRef{importName(p) + "." + k, f, e})
+						}
+					}
+				}
+			}
+		}
+	}
+	return out
+}
+
+// helperIn finds the same helper in the other version (an imported package
+// may have moved to a new version path, and may be imported by an import).
+func helperIn(r helperRef, sh *Shape) *Func {
+	if i := strings.IndexByte(r.key, '.'); i > 0 {
+		head, rest := r.key[:i], r.key[i+1:]
+		if f := sh.Funcs[r.key]; f != nil && f.Recv != "" {
+			return f
+		}
+		var find func(s *Shape, depth int) *Func
+		find = func(s *Shape, depth int) *Func {
+			if s == nil || depth > 6 {
+				return nil
+			}
+			for _, p := range sortedKeys(s.Ext) {
+				if importName(p) == head {
+					if f := s.Ext[p].Funcs[rest]; f != nil {
+						return f
+					}
+				}
+			}
+			for _, p := range sortedKeys(s.Ext) {
+				if f := find(s.Ext[p], depth+1); f != nil {
+					return f
+				}
+			}
+			return nil
+		}
+		return find(sh, 0)
+	}
+	if f := sh.Funcs[r.key]; f != nil {
+		return f
+	}
+	return sh.FuncVars[r.key]
+}
+
+// helperChanges: a check whose own text did not change can still change
+// what it does, when a helper it calls (isOwner, keyring.Has, a function
+// variable) now has another body. Every shape of helper counts: an if that
+// returns true, a named result, a method, a closure, a library method.
+func helperChanges(add func(Finding), old, new *Shape) {
+	type hit struct {
+		users []string
+		sev   Severity
+		file  string
+		line  int
+		was   string
+		now   string
+	}
+	hits := map[string]*hit{}
+	var order []string
+	for _, k := range sortedKeys(new.Funcs) {
+		n, o := new.Funcs[k], old.Funcs[k]
+		if o == nil || !isEntry(n) {
+			continue
+		}
+		oldText := map[string]bool{}
+		for _, g := range guardsDeep(old, o) {
+			oldText[g.Text] = true
+		}
+		for _, g := range guardsDeep(new, n) {
+			if !oldText[g.Text] || g.Ext {
+				continue
+			}
+			check := g.Identity || len(g.Ordered) > 0 || g.Switch != "" || callerWordRe.MatchString(g.Text)
+			if !check {
+				// Input validation (validateName, Valid()): its helpers
+				// change for many ordinary reasons.
+				continue
+			}
+			// Follow helpers that call helpers, a few levels.
+			queue := resolveHelpers(g.Text, new)
+			visited := map[string]bool{}
+			for depth := 0; len(queue) > 0 && depth < 8; depth++ {
+				var next []helperRef
+				for _, r := range queue {
+					if visited[r.key] {
+						continue
+					}
+					visited[r.key] = true
+					of := helperIn(r, old)
+					if of == nil || of.BodyNorm == "" || r.fn.BodyNorm == "" {
+						continue
+					}
+					if of.BodyNorm != r.fn.BodyNorm {
+						h := hits[r.key]
+						if h == nil {
+							h = &hit{file: r.fn.File, line: r.fn.Line, was: of.BodyNorm, now: r.fn.BodyNorm, sev: Medium}
+							hits[r.key] = h
+							order = append(order, r.key)
+						}
+						if check && widened(of.BodyNorm, r.fn.BodyNorm) {
+							h.sev = High
+						}
+						if len(h.users) < 3 && !contains(h.users, k) {
+							h.users = append(h.users, k)
+						}
+					}
+					next = append(next, resolveHelpers(r.fn.BodyNorm, r.in)...)
+				}
+				queue = next
+			}
+		}
+	}
+	for _, key := range order {
+		h := hits[key]
+		add(Finding{Severity: h.sev, Rule: RuleAuthRemoved, Func: strings.Join(h.users, ", "), File: h.file, Line: h.line,
+			Title:  "Check helper changed: " + key,
+			Detail: fmt.Sprintf("%s rely on %s in a check that reads the same, but %s now does something else. Was: %s Now: %s", strings.Join(h.users, ", "), key, key, clipCode(h.was, 160), clipCode(h.now, 160))})
+	}
+}
+
+// widened: the new body has more ways to say yes (an added ||, another
+// `return true`) or fewer ways to say no (a removed panic or `return false`).
+func widened(was, now string) bool {
+	c := func(s, sub string) int { return strings.Count(s, sub) }
+	// An equivalent rewrite uses the same names and values; a new way in
+	// brings something new (a call, a value, a variable).
+	words := func(s string) map[string]bool {
+		m := map[string]bool{}
+		for _, w := range wordRe.FindAllString(s, -1) {
+			if !goWords[w] && w != "return" && w != "if" && w != "else" && w != "true" && w != "false" && w != "panic" {
+				m[w] = true
+			}
+		}
+		return m
+	}
+	ow, nw := words(was), words(now)
+	fresh := false
+	for w := range nw {
+		if !ow[w] {
+			fresh = true
+		}
+	}
+	if !fresh {
+		return false
+	}
+	return c(now, "||") > c(was, "||") || c(now, "return true") > c(was, "return true") ||
+		c(now, "panic(") < c(was, "panic(") || c(now, "return false") < c(was, "return false") ||
+		c(now, "==") < c(was, "==") || c(now, "!=") < c(was, "!=")
+}
+
+var wordRe = regexp.MustCompile(`[A-Za-z_]\w*|"[^"]*"|\b[0-9]+\b`)
+
+func clipCode(s string, n int) string {
+	if len(s) > n {
+		return "`" + s[:n] + "…`"
+	}
+	return "`" + s + "`"
+}
+
+func contains(l []string, s string) bool {
+	for _, x := range l {
+		if x == s {
+			return true
+		}
+	}
+	return false
+}
+
+// byPosition writes parameter names as $1, $2, so a renamed parameter reads
+// the same.
+func byPosition(s string, params []string) string {
+	for i, p := range params {
+		if p != "_" && p != "" && identRe.MatchString(p) {
+			s = regexp.MustCompile(`\b`+regexp.QuoteMeta(p)+`\b`).ReplaceAllString(s, "$$p"+strconv.Itoa(i+1))
+		}
+	}
+	return s
+}
+
+// typeRenames pairs a type that disappeared with a new one whose methods
+// are the same, body for body (Schedular -> Scheduler).
+func typeRenames(old, new *Shape) map[string]string {
+	methods := func(sh *Shape, other *Shape) map[string]map[string]string {
+		inOther := map[string]bool{}
+		for _, f := range other.Funcs {
+			inOther[f.Recv] = true
+		}
+		m := map[string]map[string]string{}
+		for _, f := range sh.Funcs {
+			if f.Recv == "" || inOther[f.Recv] {
+				continue
+			}
+			if m[f.Recv] == nil {
+				m[f.Recv] = map[string]string{}
+			}
+			m[f.Recv][f.Name] = f.Sig + "|" + f.BodyNorm
+		}
+		return m
+	}
+	om, nm := methods(old, new), methods(new, old)
+	out := map[string]string{}
+	used := map[string]bool{}
+	for _, ot := range sortedKeys(om) {
+		for _, nt := range sortedKeys(nm) {
+			if used[nt] || len(om[ot]) != len(nm[nt]) {
+				continue
+			}
+			same := true
+			for k, v := range om[ot] {
+				if nm[nt][k] != v {
+					same = false
+					break
+				}
+			}
+			if same {
+				out[ot+"."] = nt + "."
+				used[nt] = true
+				break
+			}
+		}
+	}
+	return out
+}
+
+var readerMethodRe = regexp.MustCompile(`^(Get|Is|Has|Can|String|Len|Size|Contains|Equal|Valid|Iterate|Reverse|Render|Owner|Value|Find|Lookup|Count|Total|Balance|Allowance|Name|Symbol|Decimals|Address|Check|Assert|Must|Holds|Allowed|Allows|At|Index|Keys|Values|List|Each|ForEach|Show|View|Peek|Cap|Bytes|Hash|Copy|Clone|Since|Until|Before|After|Unix|Format)`)
+
+// methodWrites: does calling method m on package value v change v? Read
+// from the method itself where its package is read; otherwise judged by its
+// name (anything not named like a reader counts as a write).
+func methodWrites(sh *Shape, v, m string) bool {
+	val, pkg := sh.Vars[v]
+	if !pkg {
+		return false
+	}
+	if mutatorRe.MatchString(m) {
+		return true
+	}
+	// A method of a local type.
+	for _, f := range sh.Funcs {
+		if f.Recv != "" && f.Name == m && strings.Contains(val.Type+" "+val.Text, f.Recv) {
+			return writesRecv(f)
+		}
+	}
+	// A method of an imported type the value is built from.
+	if e := sh.extOfVar(v); e != nil {
+		for _, f := range e.Funcs {
+			if f.Recv != "" && f.Name == m {
+				return writesRecv(f)
+			}
+		}
+	}
+	// Not read: only a name that says it changes something counts.
+	return !readerMethodRe.MatchString(m) && writerMethodRe.MatchString(m)
+}
+
+var writerMethodRe = regexp.MustCompile(`^(Assign|Grant|Revoke|Transfer|Resize|Change|Reset|Enable|Disable|Toggle|Pause|Unpause|Resume|Register|Unregister|Approve|Mint|Burn|Lock|Unlock|Drop|Claim|Accept|Renounce|Promote|Demote|Elect|Appoint|Nominate|Rotate|Swap|Move|Withdraw|Deposit|Credit|Debit|Charge|Pay|Spend|Raise|Lower|Bump|Extend|Shrink|Configure|Init|Start|Stop|Halt|Freeze|Unfreeze|Ban|Unban|Allow|Deny|Block|Unblock|Write|Mark|Flag|Record|Note|Save|Commit|Apply|Make|Become|Take|Give|Join|Leave|Kick|Invite)`)
+
+// sensitive lists package values that a check reads (directly or in a
+// helper the check calls) or that paying code uses in its maths, with why.
+// Learned from use, so no name is needed.
+func sensitive(sh *Shape) map[string]string {
+	if sh.sens != nil {
+		return sh.sens
+	}
+	out := map[string]string{}
+	isVar := func(n string) bool { _, ok := sh.Vars[n]; return ok }
+	note := func(n, why string) {
+		if isVar(n) && !goWords[n] {
+			if _, had := out[n]; !had {
+				out[n] = why
+			}
+		}
+	}
+	for _, k := range sortedKeys(sh.Funcs) {
+		f := sh.Funcs[k]
+		if !isEntry(f) {
+			continue
+		}
+		for _, g := range guardsDeep(sh, f) {
+			helpers := resolveHelpers(g.Text, sh)
+			// A check written as a call (if overQuota(n), if !lim.Allow(c)):
+			// the method's value and the helper's reads decide it too.
+			if g.Identity || callerWordRe.MatchString(g.Text) {
+				for _, m := range helperCallRe.FindAllStringSubmatch(g.Text, -1) {
+					if m[1] != "" {
+						note(m[1], "who may call "+k+" (a check calls "+m[1]+"."+m[2]+")")
+					}
+				}
+			}
+			if g.Ext || !(g.Identity || len(g.Ordered) > 0 || g.Switch != "" || len(helpers) > 0) {
+				continue
+			}
+			for _, id := range g.Idents {
+				if g.Identity {
+					note(id, "who may call "+k)
+				} else {
+					note(id, "a limit or switch checked in "+k)
+				}
+			}
+			// Values read inside helpers the check calls.
+			for _, r := range helpers {
+				if r.in != sh {
+					continue
+				}
+				for _, w := range wordRe.FindAllString(r.fn.BodyNorm, -1) {
+					if g.Identity && !callerWordRe.MatchString(w) {
+						note(w, "who may call "+k+" (read in "+r.key+")")
+					} else {
+						note(w, "a limit or switch checked in "+k+" (read in "+r.key+")")
+					}
+				}
+			}
+		}
+		// Maths in paying code and its helpers (fees, cuts, rates).
+		if c, _ := reaches(sh, f, coinCalls); c != "" {
+			walk(sh, f, func(g *Func, _ int, in *Shape) {
+				if in != sh {
+					return
+				}
+				for id := range g.MathIdents {
+					note(id, "used in the maths of "+k+", which pays")
+				}
+			})
+		}
+	}
+	sh.sens = out
+	return out
 }

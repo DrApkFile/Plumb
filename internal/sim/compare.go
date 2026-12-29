@@ -165,6 +165,39 @@ func Compare(old, nw *Side, ov, nv *Version) []Diff {
 		}
 		out = append(out, d)
 	}
+	// Calls that ran in one version but could not be read in the other (a
+	// result too large, a run that hit its limit): never compared, so say so,
+	// or a hostile realm could hide its accepted path behind a flood of output.
+	var lost []string
+	reasons := map[string]bool{}
+	for _, k := range sortedKeys(nw.Outcomes) {
+		n, o := nw.Outcomes[k], old.Outcomes[k]
+		if o == nil || n.Ran == o.Ran {
+			continue
+		}
+		bad := n
+		if n.Ran {
+			bad = o
+		}
+		lost = append(lost, describe(bad.Call))
+		if bad.Error != "" {
+			reasons[clip(bad.Error, 60)] = true
+		}
+	}
+	if len(lost) > 0 {
+		var rs []string
+		for r := range reasons {
+			rs = append(rs, r)
+		}
+		sort.Strings(rs)
+		d := Diff{Severity: analyze.Medium, Func: "", Kind: "not-compared",
+			Title:  fmt.Sprintf("%d simulated calls ran in one version only", len(lost)),
+			Detail: fmt.Sprintf("These calls produced a result in one version and none in the other, so they were not compared: %s.", strings.Join(clipList(lost, 3), "; "))}
+		if len(rs) > 0 {
+			d.Detail += " Reason: " + strings.Join(clipList(rs, 2), "; ") + "."
+		}
+		out = append(out, d)
+	}
 	sort.SliceStable(out, func(i, j int) bool { return out[i].Severity > out[j].Severity })
 	return out
 }
