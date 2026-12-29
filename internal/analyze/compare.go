@@ -361,10 +361,21 @@ func Compare(old, new *Shape) []Finding {
 			usedCallerBefore = true
 		}
 	}
+	// Key removed imports by the name the code uses for them (an alias if
+	// one is given), so `ownable "gno.land/p/x/safeown"` pairs with the
+	// ownable it replaced.
+	usedName := func(sh *Shape, p string) string {
+		for _, a := range sortedKeys(sh.Aliases) {
+			if sh.Aliases[a] == p {
+				return a
+			}
+		}
+		return importName(p)
+	}
 	removedByName := map[string]string{}
-	for p := range old.Imports {
+	for _, p := range sortedKeys(old.Imports) {
 		if _, still := new.Imports[p]; !still {
-			removedByName[importName(p)] = p
+			removedByName[usedName(old, p)] = p
 		}
 	}
 	for _, p := range sortedKeys(new.Imports) {
@@ -374,22 +385,43 @@ func Compare(old, new *Shape) []Finding {
 		loc := new.Imports[p]
 		f := Finding{Severity: Low, Rule: RuleNewImport, File: loc.File, Line: loc.Line,
 			Title: "New import: " + p, Detail: "The new version depends on " + p + "."}
-		was, swapped := removedByName[importName(p)]
+		was, swapped := removedByName[usedName(new, p)]
+		if !swapped {
+			was, swapped = removedByName[importName(p)]
+		}
 		switch {
-		case swapped && importStem(was) != importStem(p) && coreNamespace(was) && !coreNamespace(p):
+		case swapped && importStem(was) != importStem(p) && coreNamespace(was) && coreNamespace(p):
+			// p/demo/ufmt -> p/nt/ufmt: a move between gno.land's own namespaces.
+			f.Detail = fmt.Sprintf("The new version moves from %s to %s, both published by gno.land. Read what changed in it.", was, p)
+			if isRealmPath(p) || (realm && (paysThrough(new, p) || extMathChanged(old, new, was, p) != "")) {
+				f.Severity = Medium
+				f.Detail += " Code that moves funds, or a realm, depends on it."
+			}
+		case swapped && importStem(was) != importStem(p):
 			f.Severity, f.Title = High, "Import swapped for one with the same name: "+p
 			if !realm {
 				f.Severity = Medium
 			}
-			f.Detail = fmt.Sprintf("The old version imported %s; the new one imports %s, which is used under the same name, so the code reads the same. Check who publishes the new package and what it does.", was, p)
+			if coreNamespace(p) {
+				// Moving to gno.land's own package is usually a clean-up.
+				f.Severity = Medium
+			}
+			f.Detail = fmt.Sprintf("The old version imported %s; the new one imports %s, from a different publisher or path, used under the same name, so the code reads the same. Check who publishes the new package and what it does.", was, p)
 		case swapped:
 			f.Detail = fmt.Sprintf("The new version moves from %s to %s (a new version of the same package). Read what changed in it.", was, p)
 			if fn := extMathChanged(old, new, was, p); realm && fn != "" {
 				f.Severity = Medium
-				f.Detail += " Its " + fn + " computes differently now, and code that moves funds uses it."
+				f.Detail += " Numbers or maths inside it changed, and code that moves funds uses it."
 			} else if realm && paysThrough(new, p) {
 				f.Severity = Medium
 				f.Detail += " Code that moves funds uses it, so a change in its maths can change an amount."
+			} else if realm && new.Ext[p] == nil && paysUsing(new, p) {
+				f.Severity = Medium
+				f.Detail += " Code that moves funds calls it and plumb could not read it, so read what changed."
+			}
+			if isRealmPath(p) {
+				f.Severity = maxSev(f.Severity, Medium)
+				f.Detail += " It is a realm: its behaviour, and anyone who controls it, affects this one."
 			}
 		case (strings.HasSuffix(p, "/unsafe") || p == "unsafe") && usedCallerBefore:
 			f.Detail = "The new version imports " + p + ". The old version already read the caller through the standard library, so this is most likely the library move to unsafe; read the uses to be sure."
@@ -571,6 +603,9 @@ func extMathChanged(old, new *Shape, was, now string) string {
 	if oe == nil || ne == nil {
 		return ""
 	}
+	// Does code that moves funds use the package, by a call or through a
+	// package variable built from it (fees.Net() with fees = split.New())?
+	used := false
 	for _, k := range sortedKeys(new.Funcs) {
 		f := new.Funcs[k]
 		c, _ := reaches(new, f, coinCalls)
@@ -578,19 +613,56 @@ func extMathChanged(old, new *Shape, was, now string) string {
 		if c == "" && t == "" {
 			continue
 		}
-		for _, call := range sortedKeys(f.PkgCalls) {
-			if f.PkgCalls[call] != now {
-				continue
-			}
-			name := call[strings.LastIndexByte(call, '.')+1:]
-			of, nf := oe.Funcs[name], ne.Funcs[name]
-			if of == nil || nf == nil {
-				continue
-			}
-			if !sameBag(of.Nums, nf.Nums) || !sameBag(of.Ops, nf.Ops) || !sameBag(of.OpSeqs, nf.OpSeqs) || !sameBag(of.Denoms, nf.Denoms) {
-				return now + "." + name
+		for call, p := range f.PkgCalls {
+			if p == now && !fmtCallRe.MatchString(call[strings.LastIndexByte(call, '.')+1:]) {
+				used = true
 			}
 		}
+		for rc := range f.RecvCalls {
+			if dot := strings.IndexByte(rc, '.'); dot > 0 && new.extOfVar(rc[:dot]) == ne {
+				used = true
+			}
+		}
+	}
+	if !used {
+		return ""
+	}
+	// Compare every number, operator, coin name and constant in the package,
+	// helpers included: a change two calls deep moves amounts just the same.
+	bag := func(sh *Shape) (nums, ops, seqs, denoms map[string]int) {
+		nums, ops, seqs, denoms = map[string]int{}, map[string]int{}, map[string]int{}, map[string]int{}
+		for _, k := range sortedKeys(sh.Funcs) {
+			f := sh.Funcs[k]
+			if isRenderName(f.Name) {
+				continue
+			}
+			for x, c := range f.Nums {
+				nums[x] += c
+			}
+			for x, c := range f.Ops {
+				ops[x] += c
+			}
+			for x, c := range f.OpSeqs {
+				seqs[x] += c
+			}
+			for x, c := range f.Denoms {
+				denoms[x] += c
+			}
+		}
+		for name, v := range sh.Consts {
+			nums["const "+name+"="+normCode(v.Text)]++
+		}
+		for name, v := range sh.Vars {
+			if v.Text != "" && !v.Ref {
+				nums["var "+name+"="+normCode(v.Text)]++
+			}
+		}
+		return
+	}
+	on, oo, os, od := bag(oe)
+	nn, no, ns, nd := bag(ne)
+	if !sameBag(on, nn) || !sameBag(oo, no) || !sameBag(os, ns) || !sameBag(od, nd) {
+		return now
 	}
 	return ""
 }
@@ -599,10 +671,57 @@ func extMathChanged(old, new *Shape, was, now string) string {
 // the origin) and the new one is gno's own standard call for the same.
 func stdCallerCheck(old, call string) bool {
 	name := call[strings.LastIndexByte(call, '.')+1:]
-	if !regexp.MustCompile(`^(IsUserCall|IsUser|IsOriginCall|AssertOriginCall|AssertIsUserCall)$`).MatchString(name) {
+	if !stdKindCallRe.MatchString(name) {
 		return false
 	}
-	return regexp.MustCompile(`\b(IsUser|IsUserCall|IsOriginCall|AssertOriginCall)\(`).MatchString(old)
+	return onlyCallerKind(old)
+}
+
+var stdKindCallRe = regexp.MustCompile(`^(IsUserCall|IsUser|IsOriginCall|AssertOriginCall|AssertIsUserCall)$`)
+
+// onlyCallerKind: a check that asks only what kind of caller this is (a
+// user, the origin) and compares the caller with nothing else.
+func onlyCallerKind(text string) bool {
+	t := strings.TrimPrefix(strings.TrimPrefix(text, "if "), "call ")
+	if !regexp.MustCompile(`\b(IsUser|IsUserCall|IsOriginCall|AssertOriginCall|AssertIsUserCall)\b`).MatchString(t) {
+		return false
+	}
+	t = regexp.MustCompile(`(?:(?:runtime|std|\w+)\.)?(?:Previous(?:Realm)?\(\)\.)?(IsUser|IsUserCall|IsOriginCall|AssertOriginCall|AssertIsUserCall)(\(\))?`).ReplaceAllString(t, "")
+	t = regexp.MustCompile(`\b(cur|rlm|runtime|std)\b`).ReplaceAllString(t, "")
+	return strings.Trim(t, " !()&|.") == ""
+}
+
+// paysUsing: a function that moves funds calls something in package path
+// other than text formatting.
+func paysUsing(sh *Shape, path string) bool {
+	for _, k := range sortedKeys(sh.Funcs) {
+		f := sh.Funcs[k]
+		uses := false
+		for c, p := range f.PkgCalls {
+			if p == path && !fmtCallRe.MatchString(c[strings.LastIndexByte(c, '.')+1:]) {
+				uses = true
+			}
+		}
+		if !uses {
+			continue
+		}
+		if c, _ := reaches(sh, f, coinCalls); c != "" {
+			return true
+		}
+		if t, _ := reaches(sh, f, tokenCalls); t != "" {
+			return true
+		}
+	}
+	return false
+}
+
+var fmtCallRe = regexp.MustCompile(`^(Sprintf|Printf|Println|Sprint|Errorf|Itoa|Atoi|FormatInt|FormatUint|ParseInt|ParseUint|Quote|String|Render|New|Join|Split|Contains|HasPrefix|HasSuffix|TrimSpace|ToLower|ToUpper|Replace|Repeat|Bold|Italic|H1|H2|H3|Link|Paragraph|BulletList)$`)
+
+func maxSev(a, b Severity) Severity {
+	if a >= b {
+		return a
+	}
+	return b
 }
 
 // mathCallRe: calls into a package that compute or move amounts.
@@ -1086,6 +1205,74 @@ func guards(add func(Finding), k string, o, n *Func, oldS, newS *Shape, approx b
 			gained = append(gained, g)
 		}
 	}
+	// A check helper inlined: the helper's own checks all still run in the
+	// new version, so losing the call to it loses nothing.
+	ngKeys := map[string]bool{}
+	for _, g := range ng {
+		ngKeys[key(g)] = true
+	}
+	var keptLost []Guard
+	for _, l := range lost {
+		if name := guardCallName(l.Text); name != "" && !strings.Contains(l.Text, "(func:") {
+			if hf := oldS.Funcs[name]; hf != nil && len(hf.Guards) > 0 {
+				all := true
+				for _, hg := range hf.Guards {
+					if !ngKeys[key(hg)] {
+						all = false
+					}
+				}
+				if all {
+					continue
+				}
+			}
+		}
+		keptLost = append(keptLost, l)
+	}
+	lost = keptLost
+	moves := false
+	if c, _ := reaches(newS, n, coinCalls); c != "" {
+		moves = true
+	} else if t, _ := reaches(newS, n, tokenCalls); t != "" {
+		moves = true
+	} else if len(n.Assigns) > 0 {
+		moves = true
+	}
+	// A call into an unread package that was given the caller may have been
+	// the check (acl.Gate(caller)); losing it from code that pays or writes
+	// state is worth reading.
+	if moves {
+		still := map[string]bool{}
+		for _, c := range n.CallerCalls {
+			still[c] = true
+			still[c[:strings.LastIndexByte(c, '.')]] = true // the same receiver or package
+		}
+		for _, c := range o.CallerCalls {
+			// Check-named calls are compared as checks above; a call whose
+			// receiver or package is still given the caller was reworded.
+			if still[c] || still[c[:strings.LastIndexByte(c, '.')]] || CheckCallRe.MatchString(c[strings.LastIndexByte(c, '.')+1:]) {
+				continue
+			}
+			p := c[:strings.LastIndexByte(c, '.')]
+			if strings.HasPrefix(c, "var:") {
+				v := oldS.Vars[strings.TrimPrefix(p, "var:")]
+				if v == nil {
+					continue
+				}
+				m := regexp.MustCompile(`^&?(\w+)\.`).FindStringSubmatch(strings.TrimSpace(v.Text))
+				if m == nil || oldS.Aliases[m[1]] == "" || isStdlibPath(oldS.Aliases[m[1]]) {
+					continue
+				}
+				p = oldS.Aliases[m[1]]
+				c = strings.TrimPrefix(c, "var:")
+			}
+			if newS.Ext[p] != nil || oldS.Ext[p] != nil {
+				continue
+			}
+			add(Finding{Severity: Medium, Rule: RuleAuthRemoved, Func: k, File: n.File, Line: n.Line, Approx: approx,
+				Title:  "Call given the caller removed: " + k,
+				Detail: fmt.Sprintf("%s no longer calls %s with the caller. plumb did not read that package, so it may have been the check on who may call. Read it.", k, c)})
+		}
+	}
 	oldID, newID, oldLocalID := 0, 0, 0
 	for _, g := range og {
 		if g.Identity {
@@ -1110,7 +1297,11 @@ func guards(add func(Finding), k string, o, n *Func, oldS, newS *Shape, approx b
 	}
 	if oldID > 0 && newID == 0 && oldLocalID == 0 {
 		// The only checks on the caller were inside imported packages.
-		add(Finding{Severity: Low, Rule: RuleAuthRemoved, Func: k, File: n.File, Line: n.Line, Approx: approx,
+		level := Low
+		if moves {
+			level = sev
+		}
+		add(Finding{Severity: level, Rule: RuleAuthRemoved, Func: k, File: n.File, Line: n.Line, Approx: approx,
 			Title:  "Check in an imported package no longer reached: " + k,
 			Detail: fmt.Sprintf("The old %s reached checks on the caller inside an imported package (%s); plumb no longer finds a path to them. Read how the new version checks who may call it.", k, texts(lost))})
 		return
@@ -1173,14 +1364,26 @@ func guards(add func(Finding), k string, o, n *Func, oldS, newS *Shape, approx b
 		}
 		lcond := strings.TrimPrefix(key(l), "if ")
 		narrowed, sameHolder, viaCall, inHelper := "", false, "", false
+		unread, crossPkg := false, false
 		for _, g := range gainedLeft {
 			gk := key(g)
 			if strings.HasPrefix(gk, "if ") && strings.Contains(gk, lcond) && strings.Contains(gk, "&&") {
 				narrowed = g.Text
 			}
-			// A check on the caller inside a read import: holders cannot be
-			// compared across packages, so it is a rewrite, not a removal.
-			if g.Identity && (g.Ext || sharesHolder(l, g, oldS, newS)) {
+			// A check call into a package plumb did not read: what it does
+			// is unknown, whatever it is given.
+			if g.Pkg != "" && newS.Ext[g.Pkg] == nil {
+				viaCall = strings.TrimPrefix(g.Text, "call ")
+				unread = true
+				continue
+			}
+			// Only a new check that itself reads the caller can stand in for
+			// one that did: `if owner == ""` mentions the holder but lets
+			// anyone through.
+			if g.Identity && g.Strong && (g.Ext || sharesHolder(l, g, oldS, newS)) {
+				if g.Ext || g.Pkg != "" {
+					crossPkg = true
+				}
 				sameHolder = true
 				if !g.Ext && !ownGuard(n, g) {
 					inHelper = true
@@ -1189,8 +1392,17 @@ func guards(add func(Finding), k string, o, n *Func, oldS, newS *Shape, approx b
 			if strings.HasPrefix(g.Text, "call ") && g.Identity {
 				viaCall = strings.TrimPrefix(g.Text, "call ")
 			}
-			// AssertOwned -> AssertOwnedBy: the same check call, renamed.
-			if strings.HasPrefix(l.Text, "call ") && strings.HasPrefix(g.Text, "call ") && commonPrefix(l.Text, g.Text) >= len("call ")+6 {
+			// AssertOwned -> AssertOwnedBy: the same check call, renamed. The
+			// verb (Assert, Require) is not the check: compare what follows.
+			if ln, gn := guardCallName(l.Text), guardCallName(g.Text); ln != "" && gn != "" && g.Strong {
+				ls, gs := checkStem(ln), checkStem(gn)
+				if len(ls) >= 4 && len(gs) >= 4 && commonPrefix(ls, gs) >= 4 && callRecv(l.Text) == callRecv(g.Text) {
+					sameHolder, inHelper = true, true
+				}
+			}
+			// AssertOriginCall -> if !IsUser(): one standard caller-kind
+			// check for another.
+			if onlyCallerKind(l.Text) && onlyCallerKind(g.Text) {
 				sameHolder, inHelper = true, true
 			}
 		}
@@ -1199,13 +1411,21 @@ func guards(add func(Finding), k string, o, n *Func, oldS, newS *Shape, approx b
 		case narrowed != "":
 			add(Finding{Severity: sev, Rule: RuleAuthRemoved, Func: k, File: n.File, Line: n.Line, Approx: approx,
 				Title:  "Access check narrowed: " + k,
-				Detail: fmt.Sprintf("`%s` became `%s`: the added condition means the check refuses callers only some of the time. Check when it no longer applies.", clip(l.Text), clip(narrowed))})
+				Detail: fmt.Sprintf("`%s` became `%s`: the added condition means the check refuses callers only some of the time. Check when it no longer applies.%s", clip(l.Text), clip(narrowed), clockNote(narrowed))})
+		case unread && !sameHolder:
+			add(Finding{Severity: Medium, Rule: RuleAuthRemoved, Func: k, File: n.File, Line: n.Line, Approx: approx,
+				Title:  "Access check moved into a call plumb cannot read: " + k,
+				Detail: fmt.Sprintf("%s no longer has `%s` and calls %s instead, which plumb could not read. Read %s and check it refuses the same callers.", k, clip(l.Text), viaCall, viaCall)})
+		case sameHolder && crossPkg:
+			add(Finding{Severity: Medium, Rule: RuleAuthRemoved, Func: k, File: n.File, Line: n.Line, Approx: approx,
+				Title:  "Access check moved into another package: " + k,
+				Detail: fmt.Sprintf("%s no longer has `%s` itself; a check in an imported package on the same holder takes its place. Read that package's check.", k, clip(l.Text))})
 		case sameHolder && inHelper:
 			add(Finding{Severity: Low, Rule: RuleAuthRemoved, Func: k, File: n.File, Line: n.Line, Approx: approx,
 				Title:  "Access check moved into a helper: " + k,
 				Detail: fmt.Sprintf("%s no longer has `%s` itself; a helper it calls checks the same holder. Check the helper is given the real caller.", k, clip(l.Text))})
 		case sameHolder:
-			add(Finding{Severity: Medium, Rule: RuleAuthRemoved, Func: k, File: n.File, Line: n.Line, Approx: approx,
+			add(Finding{Severity: Low, Rule: RuleAuthRemoved, Func: k, File: n.File, Line: n.Line, Approx: approx,
 				Title:  "Access check rewritten: " + k,
 				Detail: fmt.Sprintf("%s no longer has `%s`; a new check on the same holder replaces it. Check it refuses the same callers.", k, clip(l.Text))})
 		case viaCall != "" && stdCallerCheck(l.Text, viaCall):
@@ -1266,7 +1486,16 @@ var qualAnyRe = regexp.MustCompile(`\b\w+(\(\))?\.`)
 // value, one to one: owner -> keeper.
 func findRenames(old, new *Shape) map[string]string {
 	out := map[string]string{}
-	sig := func(v *Value) string { return normCode(v.Type) + "=" + normCode(v.Text) }
+	// admin = address("g1..") and var admin address = "g1..": the same
+	// starting value written two ways.
+	conv := regexp.MustCompile(`^(\w+(?:\.\w+)?)\((.*)\)$`)
+	sig := func(v *Value) string {
+		t, x := normCode(v.Type), normCode(v.Text)
+		if m := conv.FindStringSubmatch(x); t == "" && m != nil && !strings.Contains(m[2], ",") && (strings.HasPrefix(m[2], `"`) || strings.Trim(m[2], "0123456789") == "") {
+			t, x = m[1], m[2]
+		}
+		return t + "=" + x
+	}
 	for _, pair := range []struct{ o, n map[string]*Value }{{old.Vars, new.Vars}, {old.Consts, new.Consts}} {
 		gone := map[string][]string{}
 		for k, v := range pair.o {
@@ -1311,6 +1540,50 @@ func sharesHolder(a, b Guard, oldS, newS *Shape) bool {
 	// No variable on either side (both compare with a literal or a call):
 	// the same words mean the same holder.
 	return len(held) == 0 && a.Words == b.Words
+}
+
+// guardCallName: the function a check call names ("call x.AssertOwnedBy(...)"
+// -> "AssertOwnedBy"), "" for an if.
+func guardCallName(text string) string {
+	i := strings.Index(text, "call ")
+	if i < 0 || (i > 0 && !strings.HasSuffix(text[:i], "&& ")) {
+		return ""
+	}
+	name := text[i+len("call "):]
+	if j := strings.IndexByte(name, '('); j >= 0 {
+		name = name[:j]
+	}
+	return name[strings.LastIndexByte(name, '.')+1:]
+}
+
+// callRecv: what a check call is asked of (call Ownable.AssertOwnedBy -> Ownable).
+func callRecv(text string) string {
+	i := strings.Index(text, "call ")
+	if i < 0 {
+		return ""
+	}
+	name := text[i+len("call "):]
+	if j := strings.IndexByte(name, '('); j >= 0 {
+		name = name[:j]
+	}
+	if j := strings.LastIndexByte(name, '.'); j >= 0 {
+		return name[:j]
+	}
+	return ""
+}
+
+var checkVerbRe = regexp.MustCompile(`^(?i)(assert|require|check|only|must|ensure|verify|is|has)`)
+
+// checkStem drops the verb of a check's name: AssertOwnedBy -> OwnedBy.
+func checkStem(name string) string { return checkVerbRe.ReplaceAllString(name, "") }
+
+var clockRe = regexp.MustCompile(`\b(time\.Now|Unix|ChainHeight|BlockHeight|Height)\b`)
+
+func clockNote(s string) string {
+	if clockRe.MatchString(s) {
+		return " The condition depends on the time or block height, so it can switch the check off later without any new code."
+	}
+	return ""
 }
 
 func commonPrefix(a, b string) int {

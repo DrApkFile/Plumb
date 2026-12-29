@@ -146,6 +146,9 @@ func describe(c Call) string {
 	if c.ArgSet != "none" && c.ArgSet != "" {
 		s += " with " + c.ArgSet + " arguments (" + clip(strings.Join(c.Args, ", "), 80) + ")"
 	}
+	for _, p := range c.Pre {
+		s += " right after " + p.Persona.Name + " called " + p.Func
+	}
 	return s
 }
 
@@ -165,6 +168,9 @@ func Table(r *Result) (funcs []string, rows map[string]map[string][2]string) {
 			return
 		}
 		for _, o := range side.Outcomes {
+			if len(o.Call.Pre) > 0 {
+				continue // the table is for calls on a fresh realm
+			}
 			f := o.Call.Func
 			if rows[f] == nil {
 				rows[f] = map[string][2]string{}

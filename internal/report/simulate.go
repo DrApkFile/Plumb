@@ -18,6 +18,7 @@ type SimSection struct {
 	Ran      bool     `json:"ran"`
 	Error    string   `json:"error,omitempty"`
 	Calls    int      `json:"calls"`
+	Seqs     int      `json:"calls_after_another,omitempty"`
 	Personas []string `json:"callers"`
 	Old      *SimSide `json:"old,omitempty"`
 	New      *SimSide `json:"new,omitempty"`
@@ -170,6 +171,7 @@ func Simulate(ctx context.Context, r *Result, oldP, newP *source.Package, deps *
 func fill(sec *SimSection, res *sim.Result) {
 	sec.Ran = true
 	sec.Calls = res.Calls
+	sec.Seqs = res.Sequences
 	for _, p := range res.Personas {
 		sec.Personas = append(sec.Personas, p.Name+": "+p.Detail)
 	}
@@ -205,7 +207,11 @@ func simLines(sec *SimSection) []string {
 		return []string{"Simulation not run: " + sec.Error}
 	}
 	var l []string
-	l = append(l, fmt.Sprintf("%d generated calls per version, run with gno test in a throwaway folder; nothing signed or sent.", sec.Calls/2))
+	seqNote := ""
+	if sec.Seqs > 0 {
+		seqNote = fmt.Sprintf(" (%d of them made right after another call)", sec.Seqs)
+	}
+	l = append(l, fmt.Sprintf("%d generated calls per version%s, run with gno test in a throwaway folder; nothing signed or sent.", sec.Calls/2, seqNote))
 	for _, s := range []struct {
 		tag  string
 		side *SimSide
@@ -238,7 +244,7 @@ func simLines(sec *SimSection) []string {
 		l = append(l, line)
 	}
 	if len(sec.Table) > 0 {
-		l = append(l, "Who got through (old/new; yes = at least one call went through):")
+		l = append(l, "Who got through on a fresh realm (old/new; yes = at least one call went through):")
 		for _, row := range sec.Table {
 			var cells []string
 			for _, p := range sortedCells(row.Cells) {

@@ -246,6 +246,9 @@ func Creator(mod string) string {
 		}
 		if in && strings.HasPrefix(line, "creator") {
 			rest := strings.TrimSpace(strings.TrimPrefix(line, "creator"))
+			if !strings.HasPrefix(rest, "=") {
+				continue // creator_name = ..., not the deployer
+			}
 			rest = strings.TrimSpace(strings.TrimPrefix(rest, "="))
 			return strings.Trim(rest, `"' `)
 		}

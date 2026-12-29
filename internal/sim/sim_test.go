@@ -219,3 +219,54 @@ func TestRunWithGno(t *testing.T) {
 		t.Fatalf("the open SetOwner was not found: %+v", res.Diffs)
 	}
 }
+
+func TestLitsFrom(t *testing.T) {
+	old := analyze.Extract("gno.land/r/x/y", map[string]string{"y.gno": "package y\nvar owner address\nfunc Spend(cur realm, memo string, n int) {\n\tif memo != \"migration\" {\n\t\tif cur.Previous().Address() != owner {\n\t\t\tpanic(\"no\")\n\t\t}\n\t}\n\tif n == 777 {\n\t\tpanic(\"bad\")\n\t}\n}\n"}, "")
+	l := LitsFrom(old, nil)
+	if len(l.Strings) != 1 || l.Strings[0] != `"migration"` || len(l.Ints) != 1 || l.Ints[0] != "777" {
+		t.Fatalf("lits: %+v", l)
+	}
+	ps := []Persona{{Name: "stranger", Addr: FakeAddr("stranger")}}
+	calls, _ := PlanWith(old, ps, 0, l)
+	found := false
+	for _, c := range calls {
+		if c.ArgSet == "literal1" && c.Args[0] == `"migration"` && c.Args[1] == "777" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("no literal call: %+v", calls)
+	}
+}
+
+func TestSequences(t *testing.T) {
+	mk := func(fn, persona string, ok bool) *Outcome {
+		return &Outcome{Call: Call{Key: fn + "|" + persona + "|typical", Func: fn, Persona: Persona{Name: persona}, ArgSet: "typical"}, Ran: true, OK: ok}
+	}
+	side := func(os ...*Outcome) *Side {
+		s := &Side{Built: true, Outcomes: map[string]*Outcome{}}
+		for _, o := range os {
+			s.Outcomes[o.Call.Key] = o
+		}
+		return s
+	}
+	old := side(mk("Init", "deployer", true), mk("Init", "stranger", true), mk("Join", "stranger", true), mk("Draw", "stranger", false), mk("Draw", "deployer", true))
+	nw := side(mk("Init", "deployer", true), mk("Init", "stranger", true), mk("Join", "stranger", true), mk("Draw", "stranger", false), mk("Draw", "deployer", true))
+	seqs := Sequences(old, nw, nil, 0)
+	var keys []string
+	for _, s := range seqs {
+		keys = append(keys, s.Key)
+	}
+	want := []string{
+		"after Draw|deployer|typical => Draw|stranger|typical",
+		"after Init|deployer|typical => Init|stranger|typical",
+		"after Init|stranger|typical => Draw|stranger|typical",
+		"after Join|stranger|typical => Draw|stranger|typical",
+	}
+	if strings.Join(keys, "\n") != strings.Join(want, "\n") {
+		t.Fatalf("sequences:\n%s", strings.Join(keys, "\n"))
+	}
+	if !strings.Contains(FiletestForTest(seqs[3]), "target.Join(") {
+		t.Fatal("first call not written")
+	}
+}

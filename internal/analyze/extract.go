@@ -25,6 +25,7 @@ type Guard struct {
 	Identity bool     // about who is calling (caller, owner, admin, permissions, ...)
 	Idents   []string // raw identifiers in the condition (to learn which variables hold authority)
 	Ext      bool     // found in an imported package, not in this one
+	Pkg      string   // for a call into an imported package: its path
 	// Strong: the check reads the caller itself (cur.Previous(), a local or
 	// helper that holds it, a strongly named check call), not only a word
 	// like "permission" in its error.
@@ -42,6 +43,9 @@ type Func struct {
 	File     string
 	Line     int
 
+	// CallerCalls: calls into imported packages that are given the caller
+	// (acl.Gate(caller)); when the package is not read, such a call may be the check.
+	CallerCalls []string
 	Calls       map[string]bool   // called names: "SendCoins" and "banker.SendCoins" (and coin method values)
 	Bare        map[string]bool   // plain calls f(...) to a name that is not an import
 	Recv1       map[string]bool   // method calls x.M(...) where x is a local name or a call, not an import
@@ -132,6 +136,9 @@ type Shape struct {
 	renames map[string]string
 	// callerFuncs: package functions that return the caller.
 	callerFuncs map[string]bool
+	// callerParams: per package function, the parameters that some call
+	// site in this package gives the caller (gate(who), who := caller).
+	callerParams map[string]map[string]bool
 	// denomVars: package variables used as a coin's denomination.
 	denomVars map[string]bool
 	// payReach: functions reached from an entry function that pays.
@@ -207,11 +214,14 @@ var crossCallRe = regexp.MustCompile(`\bcross\(([\w.]+)\)\(`)
 func normCode(s string) string {
 	s = crossCallRe.ReplaceAllString(s, "$1(cross, ")
 	s = strings.ReplaceAll(s, "(cross, )", "(cross)")
+	s = crossArgRe.ReplaceAllString(s, "cross") // susers.Register(cross(cur), ..) reads as (cross, ..)
 	s = strings.ReplaceAll(s, "std.Address(", "address(")
 	s = qualRe.ReplaceAllString(s, "")
 	s = strings.ReplaceAll(s, "cur.Previous()", "PreviousRealm()")
 	return strings.Join(strings.Fields(s), " ")
 }
+
+var crossArgRe = regexp.MustCompile(`\bcross\((?:cur|rlm|r|realm|_)\)`)
 
 var goWords = map[string]bool{"nil": true, "true": true, "false": true, "len": true, "string": true, "int": true,
 	"int64": true, "uint64": true, "address": true, "err": true, "ok": true}
@@ -293,7 +303,87 @@ func Extract(pkgPath string, files map[string]string, gnoVersion string) *Shape 
 			})
 		}
 	}
+	funcDecls := map[string]*ast.FuncDecl{}
+	for _, p := range good {
+		for _, d := range p.f.Decls {
+			if fd, ok := d.(*ast.FuncDecl); ok && fd.Recv == nil && fd.Body != nil {
+				funcDecls[fd.Name.Name] = fd
+			}
+		}
+	}
+	callerParams := map[string]map[string]bool{}
+	for round := 0; round < 3; round++ {
+		for _, p := range good {
+			src := func(n ast.Node) string {
+				s, e := p.fset.Position(n.Pos()).Offset, p.fset.Position(n.End()).Offset
+				if s >= 0 && e <= len(p.src) && s < e {
+					return p.src[s:e]
+				}
+				return ""
+			}
+			for _, d := range p.f.Decls {
+				fd, ok := d.(*ast.FuncDecl)
+				if !ok || fd.Body == nil {
+					continue
+				}
+				locals := map[string]bool{}
+				if fd.Recv == nil {
+					for n := range callerParams[fd.Name.Name] {
+						locals[n] = true
+					}
+				}
+				isCaller := func(e ast.Expr) bool {
+					if callerValueRe.MatchString(strings.TrimSpace(src(e))) {
+						return true
+					}
+					switch t := e.(type) {
+					case *ast.Ident:
+						return locals[t.Name]
+					case *ast.CallExpr:
+						if id, ok := t.Fun.(*ast.Ident); ok && callerFuncs[id.Name] {
+							return true
+						}
+					}
+					return false
+				}
+				ast.Inspect(fd.Body, func(n ast.Node) bool {
+					switch t := n.(type) {
+					case *ast.FuncLit:
+						return false
+					case *ast.AssignStmt:
+						if t.Tok == token.DEFINE && len(t.Lhs) == len(t.Rhs) {
+							for i, l := range t.Lhs {
+								if id, ok := l.(*ast.Ident); ok && isCaller(t.Rhs[i]) {
+									locals[id.Name] = true
+								}
+							}
+						}
+					case *ast.ReturnStmt:
+						if fd.Recv == nil && len(t.Results) == 1 && isCaller(t.Results[0]) {
+							callerFuncs[fd.Name.Name] = true
+						}
+					case *ast.CallExpr:
+						id, ok := t.Fun.(*ast.Ident)
+						if !ok || funcDecls[id.Name] == nil {
+							break
+						}
+						names := paramNames(funcDecls[id.Name])
+						for i, a := range t.Args {
+							if i < len(names) && names[i] != "_" && isCaller(a) {
+								if callerParams[id.Name] == nil {
+									callerParams[id.Name] = map[string]bool{}
+								}
+								callerParams[id.Name][names[i]] = true
+							}
+						}
+					}
+					return true
+				})
+			}
+		}
+	}
 	sh.callerFuncs = callerFuncs
+	sh.callerParams = callerParams
 	for _, p := range good {
 		extractFile(sh, p.fset, p.f, p.name, p.src, callbackTypes, exportedTypes)
 	}
@@ -349,7 +439,7 @@ func (sh *Shape) finish() {
 	for _, f := range sh.Funcs {
 		for i, g := range f.Guards {
 			for _, id := range g.Idents {
-				if _, c := sh.charge[id]; c && isPkg(id) {
+				if _, c := sh.charge[id]; c && isPkg(id) && !emptyCheckRe.MatchString(g.Text) {
 					f.Guards[i].Identity, f.Guards[i].Strong = true, true
 				}
 			}
@@ -563,7 +653,11 @@ func extractFile(sh *Shape, fset *token.FileSet, f *ast.File, name, src string, 
 						}
 					}
 				}
-				readBody(fn, d.Body, imports, text, isRenderName(fn.Name), addLit, sh.callerFuncs)
+				var cp map[string]bool
+				if fn.Recv == "" {
+					cp = sh.callerParams[fn.Name]
+				}
+				readBody(fn, d.Body, imports, text, isRenderName(fn.Name), addLit, sh.callerFuncs, cp)
 			}
 			sh.Funcs[fn.Key] = fn
 		}
@@ -582,7 +676,7 @@ func newFunc(name, file string, line int) *Func {
 		PayTo: map[string]bool{}, Nums: map[string]int{}, Denoms: map[string]int{}, Ops: map[string]int{}, Builds: map[string]bool{}, RetMethods: map[string]bool{}, DenomIdents: map[string]bool{}, OpSeqs: map[string]int{}, LoopNums: map[string]int{}}
 }
 
-func readBody(fn *Func, body *ast.BlockStmt, imports map[string]string, text func(ast.Node) string, inRender bool, addLit func(*ast.BasicLit, bool), callerFuncs map[string]bool) {
+func readBody(fn *Func, body *ast.BlockStmt, imports map[string]string, text func(ast.Node) string, inRender bool, addLit func(*ast.BasicLit, bool), callerFuncs, callerParams map[string]bool) {
 	isCallerCall := func(e ast.Expr) bool {
 		if ce, ok := e.(*ast.CallExpr); ok {
 			if id, ok := ce.Fun.(*ast.Ident); ok && callerFuncs[id.Name] {
@@ -598,6 +692,29 @@ func readBody(fn *Func, body *ast.BlockStmt, imports map[string]string, text fun
 	}
 	// callerLocals: local names that hold the caller (x := cur.Previous().Address()).
 	callerLocals := map[string]bool{}
+	for n := range callerParams {
+		callerLocals[n] = true
+	}
+	// Locals that hold the caller, found before the guards are read so a
+	// guard written with one reads the same as the inline form.
+	ast.Inspect(body, func(n ast.Node) bool {
+		// Only new locals (x := ...): `owner = caller` sets a package
+		// variable, which is the holder, not the caller.
+		if as, ok := n.(*ast.AssignStmt); ok && as.Tok == token.DEFINE && len(as.Lhs) == len(as.Rhs) {
+			for i, l := range as.Lhs {
+				if id, ok := l.(*ast.Ident); ok && (callerValueRe.MatchString(strings.TrimSpace(text(as.Rhs[i]))) || isCallerCall(as.Rhs[i])) {
+					callerLocals[id.Name] = true
+				}
+				if id, ok := l.(*ast.Ident); ok {
+					if rid, ok := as.Rhs[i].(*ast.Ident); ok && callerLocals[rid.Name] {
+						callerLocals[id.Name] = true
+					}
+				}
+			}
+		}
+		return true
+	})
+	ifPaths, callPaths, stmtCalls := guardPaths(body, text, callerLocals)
 	guardConds := map[ast.Node]bool{}
 	ast.Inspect(body, func(n ast.Node) bool {
 		switch n := n.(type) {
@@ -608,7 +725,7 @@ func readBody(fn *Func, body *ast.BlockStmt, imports map[string]string, text fun
 					if !ok {
 						continue
 					}
-					if callerExprRe.MatchString(text(n.Rhs[i])) || isCallerCall(n.Rhs[i]) {
+					if n.Tok == token.DEFINE && (callerValueRe.MatchString(strings.TrimSpace(text(n.Rhs[i]))) || isCallerCall(n.Rhs[i])) {
 						callerLocals[id.Name] = true
 					}
 					r := n.Rhs[i]
@@ -659,6 +776,10 @@ func readBody(fn *Func, body *ast.BlockStmt, imports map[string]string, text fun
 			}
 		case *ast.IfStmt:
 			if g, isGuard := guardOf(n, text, callerLocals, callerFuncs); isGuard {
+				if p := ifPaths[n]; p != "" && g.Identity {
+					// A check on the caller that runs only under another condition.
+					g.Text = "if " + p + " && " + strings.TrimPrefix(g.Text, "if ")
+				}
 				fn.Guards = append(fn.Guards, g)
 				guardConds[n.Cond] = true
 				if n.Init != nil {
@@ -679,7 +800,11 @@ func readBody(fn *Func, body *ast.BlockStmt, imports map[string]string, text fun
 					fn.Bare[fun.Name] = true
 				}
 				if CheckCallRe.MatchString(fun.Name) {
-					fn.Guards = append(fn.Guards, callGuard(fun.Name, n, text, callerLocals, callerFuncs))
+					g := callGuard(fun.Name, n, text, callerLocals, callerFuncs)
+					if p := callPaths[n]; p != "" && g.Identity {
+						g.Text = "if " + p + " && " + g.Text
+					}
+					fn.Guards = append(fn.Guards, g)
 				}
 				if fun.Name == "delete" && len(n.Args) > 0 {
 					if r := rootIdent(n.Args[0]); r != "" {
@@ -721,7 +846,38 @@ func readBody(fn *Func, body *ast.BlockStmt, imports map[string]string, text fun
 					fn.Previous = true
 				}
 				if CheckCallRe.MatchString(name) {
-					fn.Guards = append(fn.Guards, callGuard(name, n, text, callerLocals, callerFuncs))
+					g := callGuard(name, n, text, callerLocals, callerFuncs)
+					if r := rootIdent(fun.X); r != "" {
+						if p, imported := imports[r]; !imported {
+							// Ownable.AssertOwnedBy: the receiver holds authority.
+							g.Idents = append(g.Idents, r)
+						} else if !isStdlibPath(p) {
+							// guard.AssertOwner(...): a check in another package.
+							g.Pkg = p
+						}
+					}
+					if p := callPaths[n]; p != "" && g.Identity {
+						g.Text = "if " + p + " && " + g.Text
+					}
+					fn.Guards = append(fn.Guards, g)
+				}
+				if x, ok := fun.X.(*ast.Ident); ok && stmtCalls[n] && !buildCallRe.MatchString(name) {
+					target := ""
+					if p, imported := imports[x.Name]; imported && !isStdlibPath(p) {
+						target = p + "." + name
+					} else if !imported {
+						// staff.Gate(caller) on a package variable built from an
+						// import; resolved against the package's variables later.
+						target = "var:" + x.Name + "." + name
+					}
+					if target != "" {
+						for _, a := range n.Args {
+							if callerValueRe.MatchString(strings.TrimSpace(text(a))) || isCallerLocal(a, callerLocals) || isCallerCall(a) {
+								fn.CallerCalls = append(fn.CallerCalls, target)
+								break
+							}
+						}
+					}
 				}
 				if mutatorRe.MatchString(name) {
 					if r := rootIdent(fun.X); r != "" {
@@ -768,13 +924,34 @@ func callGuard(name string, ce *ast.CallExpr, text func(ast.Node) string, caller
 			switch t := x.(type) {
 			case *ast.FuncLit:
 				// A closure handed to a check (DoByPrevious(..., func(){...}))
-				// is the work it guards, not part of the check.
+				// is the work it guards, not part of the check; one that
+				// returns a bool (authorize(func() bool { return caller == owner }))
+				// is the check itself.
+				if pred := predicateOf(t, text); pred != nil {
+					g.Text += "(func: " + normCaller(normCode(text(pred)), callerLocals) + ")"
+					ast.Inspect(pred, func(y ast.Node) bool {
+						switch u := y.(type) {
+						case *ast.Ident:
+							if callerWordRe.MatchString(u.Name) || callerLocals[u.Name] {
+								g.Identity, g.Strong = true, true
+							}
+						case *ast.BinaryExpr:
+							if u.Op == token.EQL || u.Op == token.NEQ {
+								g.Idents = append(g.Idents, rootIdent(u.X), rootIdent(u.Y))
+							}
+						}
+						return true
+					})
+					if callerExprRe.MatchString(text(pred)) {
+						g.Identity, g.Strong = true, true
+					}
+				}
 				return false
 			case *ast.Ident:
 				if callerWordRe.MatchString(t.Name) || callerLocals[t.Name] {
 					g.Identity, g.Strong = true, true
 				}
-				if !amountNameRe.MatchString(t.Name) {
+				if !amountNameRe.MatchString(lastWord(t.Name)) {
 					g.Idents = append(g.Idents, t.Name)
 				}
 			case *ast.CallExpr:
@@ -793,7 +970,223 @@ func callGuard(name string, ce *ast.CallExpr, text func(ast.Node) string, caller
 
 // amountNameRe: names of amounts and limits, which a check can take beside
 // the caller without being a list of who may act.
-var amountNameRe = regexp.MustCompile(`(?i)(amount|balance|fee|price|limit|^min|^max|cap$|count|deposit|threshold|duration|delay|timeout)`)
+var amountNameRe = regexp.MustCompile(`(?i)^(amount|amounts|balance|balances|fee|fees|price|prices|limit|limits|min|minimum|max|maximum|cap|count|deposit|threshold|duration|delay|timeout|bps|rate|total|supply)$`)
+
+// emptyCheckRe: a check that the holder is set (owner == ""), which lets
+// anyone through once it is.
+var emptyCheckRe = regexp.MustCompile(`^if (?:.* && )?(?:[\w.]+ (?:==|!=) (?:""|nil|0|false|true|address\(""\))|(?:""|nil|0) (?:==|!=) [\w.]+|len\([\w.]+\) (?:==|!=|<|<=|>|>=) \d+|![\w.]+\.IsValid\(\)|[\w.]+\.IsZero\(\))$`)
+
+// lastWord: the last word of a camelCase or snake_case name, which names
+// what it holds (approvedAccounts -> Accounts, minFee -> Fee).
+func lastWord(name string) string {
+	name = strings.TrimRight(name, "_0123456789")
+	if i := strings.LastIndexByte(name, '_'); i >= 0 && i < len(name)-1 {
+		return name[i+1:]
+	}
+	for i := len(name) - 1; i > 0; i-- {
+		if name[i] >= 'A' && name[i] <= 'Z' && name[i-1] >= 'a' && name[i-1] <= 'z' {
+			return name[i:]
+		}
+	}
+	return name
+}
+
+// predicateOf: the returned condition of a closure that returns one bool.
+func predicateOf(fl *ast.FuncLit, text func(ast.Node) string) ast.Expr {
+	rs := fl.Type.Results
+	if rs == nil || len(rs.List) != 1 || len(rs.List[0].Names) > 1 {
+		return nil
+	}
+	if id, ok := rs.List[0].Type.(*ast.Ident); !ok || id.Name != "bool" {
+		return nil
+	}
+	var out ast.Expr
+	parts := []string{}
+	ast.Inspect(fl.Body, func(n ast.Node) bool {
+		if _, ok := n.(*ast.FuncLit); ok {
+			return false
+		}
+		if r, ok := n.(*ast.ReturnStmt); ok && len(r.Results) == 1 {
+			if out == nil {
+				out = r.Results[0]
+			}
+			parts = append(parts, text(r.Results[0]))
+		}
+		return true
+	})
+	if len(parts) > 1 {
+		// Several returns: compare them all, joined.
+		return &ast.BasicLit{Kind: token.STRING, Value: strings.Join(parts, " || ")}
+	}
+	return out
+}
+
+func isCallerLocal(e ast.Expr, callerLocals map[string]bool) bool {
+	id, ok := e.(*ast.Ident)
+	return ok && callerLocals[id.Name]
+}
+
+// paramNames lists a function's parameter names in order ("_" for unnamed).
+func paramNames(fd *ast.FuncDecl) []string {
+	var out []string
+	if fd.Type.Params == nil {
+		return out
+	}
+	for _, f := range fd.Type.Params.List {
+		if len(f.Names) == 0 {
+			out = append(out, "_")
+		}
+		for _, n := range f.Names {
+			out = append(out, n.Name)
+		}
+	}
+	return out
+}
+
+// callerValueRe: an expression that is the caller itself (its realm or its
+// address), not one that only uses it.
+var callerValueRe = regexp.MustCompile(`^(?:(?:runtime|std)\.)?(?:\w+\.Previous|PreviousRealm)\(\)(?:\.Address\(\)|\.PkgPath\(\))?$|^(?:(?:runtime|std)\.)?OriginCaller\(\)$`)
+
+// callerTextRe: the ways code spells the caller's address inline.
+var callerTextRe = regexp.MustCompile(`\b(?:(?:runtime|std)\.)?(?:\w+\.Previous|PreviousRealm)\(\)\.Address\(\)|\b(?:(?:runtime|std)\.)?OriginCaller\(\)`)
+
+// normCaller writes the caller the same way however the code holds it
+// (inline, or in a local or a helper parameter given the caller).
+func normCaller(s string, callerLocals map[string]bool) string {
+	s = callerTextRe.ReplaceAllStringFunc(s, func(m string) string {
+		if strings.Contains(m, "OriginCaller") {
+			return "origincaller"
+		}
+		return "caller"
+	})
+	for n := range callerLocals {
+		if n == "caller" {
+			continue
+		}
+		s = regexp.MustCompile(`\b`+regexp.QuoteMeta(n)+`\b`).ReplaceAllString(s, "caller")
+	}
+	return s
+}
+
+// guardPaths finds, for checks inside a function body, the conditions they
+// run under: enclosing if/else branches, switch cases, and early returns
+// before them (if done { return }). A check that gains such a condition runs
+// only some of the time.
+func guardPaths(body *ast.BlockStmt, text func(ast.Node) string, callerLocals map[string]bool) (map[*ast.IfStmt]string, map[*ast.CallExpr]string, map[*ast.CallExpr]bool) {
+	ifs := map[*ast.IfStmt]string{}
+	calls := map[*ast.CallExpr]string{}
+	stmts := map[*ast.CallExpr]bool{} // calls made as statements, whose result is not kept
+	cond := func(e ast.Node) string { return normCaller(normCode(text(e)), callerLocals) }
+	var walk func(list []ast.Stmt, path []string)
+	walk = func(list []ast.Stmt, path []string) {
+		pre := append([]string(nil), path...)
+		for _, st := range list {
+			switch s := st.(type) {
+			case *ast.IfStmt:
+				if len(pre) > 0 {
+					ifs[s] = strings.Join(pre, " && ")
+				}
+				if s.Init != nil {
+					if es, ok := s.Init.(*ast.ExprStmt); ok {
+						if ce, ok := es.X.(*ast.CallExpr); ok && len(pre) > 0 {
+							calls[ce] = strings.Join(pre, " && ")
+						}
+					}
+					// if err := acl.Gate(caller); err != nil: the call is the check.
+					if as, ok := s.Init.(*ast.AssignStmt); ok && len(as.Rhs) == 1 {
+						if ce, ok := as.Rhs[0].(*ast.CallExpr); ok {
+							stmts[ce] = true
+						}
+					}
+				}
+				c := cond(s.Cond)
+				walk(s.Body.List, append(append([]string(nil), pre...), c))
+				switch e := s.Else.(type) {
+				case *ast.BlockStmt:
+					walk(e.List, append(append([]string(nil), pre...), "!("+c+")"))
+				case *ast.IfStmt:
+					walk([]ast.Stmt{e}, append(append([]string(nil), pre...), "!("+c+")"))
+				}
+				if s.Else == nil && earlyExit(s, text) && !plainFlowRe.MatchString(c) {
+					pre = append(pre, "!("+c+")")
+				}
+			case *ast.ExprStmt:
+				if ce, ok := s.X.(*ast.CallExpr); ok {
+					stmts[ce] = true
+					if len(pre) > 0 {
+						calls[ce] = strings.Join(pre, " && ")
+					}
+				}
+			case *ast.BlockStmt:
+				walk(s.List, pre)
+			case *ast.ForStmt:
+				walk(s.Body.List, pre)
+			case *ast.RangeStmt:
+				walk(s.Body.List, pre)
+			case *ast.LabeledStmt:
+				walk([]ast.Stmt{s.Stmt}, pre)
+			case *ast.SwitchStmt:
+				tag := ""
+				if s.Tag != nil {
+					tag = cond(s.Tag)
+				}
+				for _, c := range s.Body.List {
+					cc := c.(*ast.CaseClause)
+					var es []string
+					for _, e := range cc.List {
+						es = append(es, cond(e))
+					}
+					label := "default"
+					if len(es) > 0 {
+						label = strings.Join(es, ",")
+					}
+					walk(cc.Body, append(append([]string(nil), pre...), "case("+tag+":"+label+")"))
+				}
+			}
+		}
+	}
+	walk(body.List, nil)
+	return ifs, calls, stmts
+}
+
+// buildCallRe: calls that build or look up a value rather than decide
+// whether to go on.
+var buildCallRe = regexp.MustCompile(`^(New\w*|Must\w*|Make\w*|Construct\w*|Get\w*|Find\w*|Parse\w*|Format\w*|Render\w*|String|Sprintf)$`)
+
+// plainFlowRe: early returns that only handle a missing value or an error
+// (if err != nil, if !found, if x == nil); they are ordinary flow, not a way
+// around the checks after them.
+var plainFlowRe = regexp.MustCompile(`^(?:!?\w+|\w+ (?:==|!=) nil|err != nil|!\w+\.\w+\(.*\)|len\(\w+\) == 0)$`)
+
+// earlyExit: an if whose body leaves the function quietly (return with no
+// error and no panic), so code after it runs only when its condition fails.
+func earlyExit(s *ast.IfStmt, text func(ast.Node) string) bool {
+	if len(s.Body.List) == 0 {
+		return false
+	}
+	r, ok := s.Body.List[len(s.Body.List)-1].(*ast.ReturnStmt)
+	if !ok {
+		return false
+	}
+	for _, x := range r.Results {
+		if isErrorExpr(x) {
+			return false
+		}
+		if id, ok := x.(*ast.Ident); ok && (id.Name == "err" || strings.HasSuffix(id.Name, "Err")) {
+			return false
+		}
+	}
+	bad := false
+	ast.Inspect(s.Body, func(n ast.Node) bool {
+		if ce, ok := n.(*ast.CallExpr); ok {
+			if id, ok := ce.Fun.(*ast.Ident); ok && id.Name == "panic" {
+				bad = true
+			}
+		}
+		return !bad
+	})
+	return !bad
+}
 
 // callerWordRe: names that are about the caller wherever they appear.
 var callerWordRe = regexp.MustCompile(`(?i)^(caller|sender|signer|previous|previousrealm|origincaller|isuser|isusercall|isorigincall|msgsender)$`)
@@ -1034,6 +1427,10 @@ func guardOf(n *ast.IfStmt, text func(ast.Node) string, callerLocals, callerFunc
 		switch t := x.(type) {
 		case *ast.FuncLit:
 			return false
+		case *ast.IfStmt:
+			// A panic inside a nested if belongs to that check; this if is
+			// only the condition it runs under.
+			return false
 		case *ast.CallExpr:
 			if id, isId := t.Fun.(*ast.Ident); isId && id.Name == "panic" {
 				stops = true
@@ -1144,7 +1541,9 @@ func guardOf(n *ast.IfStmt, text func(ast.Node) string, callerLocals, callerFunc
 		case *ast.FuncLit:
 			return false
 		case *ast.Ident:
-			if !goWords[t.Name] && !qualRe.MatchString(t.Name+".") {
+			if callerLocals[t.Name] {
+				words["caller"] = true
+			} else if !goWords[t.Name] && !qualRe.MatchString(t.Name+".") {
 				words[strings.ToLower(t.Name)] = true
 			}
 			if callerWordRe.MatchString(t.Name) || callerLocals[t.Name] {
@@ -1184,7 +1583,32 @@ func guardOf(n *ast.IfStmt, text func(ast.Node) string, callerLocals, callerFunc
 	if callerExprRe.MatchString(condText) {
 		identity, strong = true, true
 	}
-	return Guard{Text: "if " + normCode(condText), Words: strings.Join(list, ","), Identity: identity, Idents: idents, Strong: strong}, true
+	norm := normCaller(normCode(condText), callerLocals)
+	if norm != normCode(condText) {
+		// The caller written inline reads as "caller", like a local holding it.
+		var keep []string
+		for _, w := range list {
+			switch w {
+			case "cur", "previous", "previousrealm", "address", "runtime", "std", "rlm", "r":
+			default:
+				keep = append(keep, w)
+			}
+		}
+		keep = append(keep, "caller")
+		sort.Strings(keep)
+		list = dedupe(keep)
+	}
+	return Guard{Text: "if " + norm, Words: strings.Join(list, ","), Identity: identity, Idents: idents, Strong: strong}, true
+}
+
+func dedupe(l []string) []string {
+	var out []string
+	for i, w := range l {
+		if i == 0 || w != l[i-1] {
+			out = append(out, w)
+		}
+	}
+	return out
 }
 
 // isErrorExpr: a returned value that reads as an error, not a plain value.
@@ -1639,4 +2063,10 @@ func (sh *Shape) WatchList() []string {
 		out = out[:MaxWatch]
 	}
 	return out
+}
+
+// isStdlibPath: a gno standard library import ("chain/banker"), not a package
+// published on chain.
+func isStdlibPath(p string) bool {
+	return !strings.Contains(strings.SplitN(p, "/", 2)[0], ".")
 }

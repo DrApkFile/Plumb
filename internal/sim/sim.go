@@ -93,6 +93,17 @@ type Call struct {
 	Results []string // result types
 	ArgSet  string
 	Send    int64 // ugnot sent with the call
+	// Pre: calls made first, in the same run, so a call can be tried after
+	// another changed the realm's state (InitOwner twice; Join then Withdraw).
+	// A run whose first calls fail is left out.
+	Pre []Call
+}
+
+// Lits are values taken from the code's own checks (memo != "migration",
+// amount == 777), tried as arguments because fixed values never hit them.
+type Lits struct {
+	Strings []string // Gno string literals, quoted
+	Ints    []string
 }
 
 // Outcome is what one call did.
@@ -132,11 +143,12 @@ type Diff struct {
 
 // Result of a simulation.
 type Result struct {
-	Old, New *Side
-	Diffs    []Diff
-	Calls    int
-	Personas []Persona
-	Gno      string
+	Old, New  *Side
+	Diffs     []Diff
+	Calls     int
+	Sequences int // calls made right after another call
+	Personas  []Persona
+	Gno       string
 }
 
 var (
@@ -246,6 +258,11 @@ func printable(t string) bool {
 // set of arguments. Functions that change things come first; the list is cut
 // at max calls.
 func Plan(sh *analyze.Shape, personas []Persona, max int) (calls []Call, skipped []string) {
+	return PlanWith(sh, personas, max, Lits{})
+}
+
+// PlanWith is Plan with literal values from the code to try as arguments.
+func PlanWith(sh *analyze.Shape, personas []Persona, max int, lits Lits) (calls []Call, skipped []string) {
 	type cand struct {
 		f       *analyze.Func
 		params  []string
@@ -305,12 +322,17 @@ func Plan(sh *analyze.Shape, personas []Persona, max int) (calls []Call, skipped
 				}
 			}
 		}
+		for i := 0; i < maxLits; i++ {
+			if litFits(c.params, lits, i) {
+				sets = append(sets, fmt.Sprintf("literal%d", i+1))
+			}
+		}
 		var batch []Call
 		for _, pe := range personas {
 			for _, set := range sets {
 				var args []string
 				for _, p := range c.params {
-					args = append(args, argFor(normType(p), set, pe))
+					args = append(args, argForLit(normType(p), set, pe, lits))
 				}
 				send := int64(0)
 				if analyze.Reaches(sh, c.f, "OriginSend") {
@@ -346,6 +368,86 @@ func hasSigned(params []string) bool {
 	return false
 }
 
+const maxLits = 3
+
+// litFits: the i-th literal of some kind matches one of the parameters.
+func litFits(params []string, lits Lits, i int) bool {
+	for _, p := range params {
+		t := normType(p)
+		if t == "string" && i < len(lits.Strings) {
+			return true
+		}
+		if (strings.HasPrefix(t, "int") || strings.HasPrefix(t, "uint")) && i < len(lits.Ints) {
+			return true
+		}
+	}
+	return false
+}
+
+func argForLit(t, set string, pe Persona, lits Lits) string {
+	if strings.HasPrefix(set, "literal") {
+		i := int(set[len(set)-1]-'0') - 1
+		switch {
+		case t == "string" && i < len(lits.Strings):
+			return lits.Strings[i]
+		case (strings.HasPrefix(t, "int") || strings.HasPrefix(t, "uint")) && i < len(lits.Ints):
+			if v := lits.Ints[i]; !(strings.HasPrefix(t, "uint") && strings.HasPrefix(v, "-")) {
+				return v
+			}
+		}
+		return argFor(t, "typical", pe)
+	}
+	return argFor(t, set, pe)
+}
+
+var (
+	litStrRe = regexp.MustCompile(`"[A-Za-z0-9 _.:/@-]{1,64}"`)
+	litIntRe = regexp.MustCompile(`(?:==|!=|<|>|<=|>=)\s*(-?\d{1,18})\b|\b(-?\d{1,18})\s*(?:==|!=|<|>|<=|>=)`)
+)
+
+// LitsFrom collects the literals that the checks of both versions compare
+// against, the same list for both so their calls line up.
+func LitsFrom(shapes ...*analyze.Shape) Lits {
+	strs, ints := map[string]bool{}, map[string]bool{}
+	for _, sh := range shapes {
+		if sh == nil {
+			continue
+		}
+		for _, f := range sh.Funcs {
+			for _, g := range f.Guards {
+				for _, m := range litStrRe.FindAllString(g.Text, -1) {
+					if m != `""` {
+						strs[m] = true
+					}
+				}
+				for _, m := range litIntRe.FindAllStringSubmatch(g.Text, -1) {
+					v := m[1]
+					if v == "" {
+						v = m[2]
+					}
+					if v != "0" && v != "1" {
+						ints[v] = true
+					}
+				}
+			}
+		}
+	}
+	var l Lits
+	for _, k := range sortedKeys(strs) {
+		l.Strings = append(l.Strings, k)
+	}
+	for _, k := range sortedKeys(ints) {
+		l.Ints = append(l.Ints, k)
+	}
+	if len(l.Strings) > maxLits {
+		l.Strings = l.Strings[:maxLits]
+	}
+	if len(l.Ints) > maxLits {
+		l.Ints = l.Ints[:maxLits]
+	}
+	return l
+}
+
 func argFor(t, set string, pe Persona) string {
 	if t == "address" {
 		switch set {
@@ -364,6 +466,87 @@ func argFor(t, set string, pe Persona) string {
 		}
 	}
 	return argValues[t][set]
+}
+
+// Sequences picks pairs of calls for the second round: a function the
+// deployer can call, called again by a stranger after it (set-once checks),
+// and each call a stranger could make, followed by each call a stranger was
+// refused (Join, then Withdraw). Only calls both versions ran are used.
+func Sequences(old, nw *Side, personas []Persona, max int) []Call {
+	typical := func(side *Side, fn, persona string) *Outcome {
+		for _, set := range []string{"typical", "none"} {
+			if o := side.Outcomes[fn+"|"+persona+"|"+set]; o != nil && o.Ran {
+				return o
+			}
+		}
+		return nil
+	}
+	var fns []string
+	seen := map[string]bool{}
+	for _, k := range sortedKeys(old.Outcomes) {
+		o := old.Outcomes[k]
+		if len(o.Call.Pre) > 0 || seen[o.Call.Func] {
+			continue
+		}
+		if _, both := nw.Outcomes[k]; both {
+			seen[o.Call.Func] = true
+			fns = append(fns, o.Call.Func)
+		}
+	}
+	both := func(fn, persona string) (*Outcome, *Outcome) {
+		return typical(old, fn, persona), typical(nw, fn, persona)
+	}
+	seq := func(pre, main *Outcome) Call {
+		c := main.Call
+		p := pre.Call
+		p.Pre = nil
+		c.Pre = []Call{p}
+		c.Key = "after " + p.Key + " => " + main.Call.Key
+		return c
+	}
+	var out []Call
+	addSeq := func(c Call) bool {
+		if max > 0 && len(out) >= max {
+			return false
+		}
+		out = append(out, c)
+		return true
+	}
+	// Set-once: the deployer calls F, then a stranger (and the deployer) call F again.
+	for _, fn := range fns {
+		od, nd := both(fn, "deployer")
+		os, ns := both(fn, "stranger")
+		if od == nil || nd == nil || os == nil || ns == nil || !(od.OK && nd.OK) {
+			continue
+		}
+		if !addSeq(seq(od, os)) {
+			return out
+		}
+	}
+	// Enable: a stranger calls A (which goes through), then F (which a
+	// stranger was refused on its own in either version).
+	for _, a := range fns {
+		oa, na := both(a, "stranger")
+		// The first call must go through on its own in both versions: gno
+		// records no output before a panic, so a failure later in the run
+		// can only be told apart if the first call is known to succeed.
+		if oa == nil || na == nil || !(oa.OK && na.OK) {
+			continue
+		}
+		for _, f := range fns {
+			if f == a {
+				continue
+			}
+			of, nf := both(f, "stranger")
+			if of == nil || nf == nil || (of.OK && nf.OK) {
+				continue
+			}
+			if !addSeq(seq(oa, of)) {
+				return out
+			}
+		}
+	}
+	return out
 }
 
 // Run simulates both versions with the same personas and compares them.
@@ -415,8 +598,9 @@ func Run(ctx context.Context, cfg Config, old, nw *Version) (*Result, error) {
 		}
 		defer os.RemoveAll(work)
 	}
+	lits := LitsFrom(old.Shape, nw.Shape)
 	for _, v := range []*Version{old, nw} {
-		calls, skipped := Plan(v.Shape, personas, cfg.MaxCalls)
+		calls, skipped := PlanWith(v.Shape, personas, cfg.MaxCalls, lits)
 		side := runVersion(ctx, cfg, filepath.Join(work, v.Label), v, calls)
 		side.Skipped = append(side.Skipped, skipped...)
 		if v == old {
@@ -425,6 +609,25 @@ func Run(ctx context.Context, cfg Config, old, nw *Version) (*Result, error) {
 			res.New = side
 		}
 		res.Calls += len(calls)
+	}
+	// Second round: calls made right after another call, so a check that
+	// depends on state (set once, a member list) is tried after the state
+	// changes. Same list for both versions.
+	if res.Old.Built && res.New.Built && ctx.Err() == nil {
+		if seqs := Sequences(res.Old, res.New, personas, cfg.MaxCalls/3); len(seqs) > 0 {
+			for _, v := range []*Version{old, nw} {
+				side := runVersion(ctx, cfg, filepath.Join(work, v.Label+"-seq"), v, seqs)
+				dst := res.Old
+				if v == nw {
+					dst = res.New
+				}
+				for k, o := range side.Outcomes {
+					dst.Outcomes[k] = o
+				}
+			}
+			res.Calls += 2 * len(seqs)
+			res.Sequences = len(seqs)
+		}
 	}
 	res.Diffs = Compare(res.Old, res.New, old, nw)
 	return res, nil
@@ -524,9 +727,13 @@ func runVersion(ctx context.Context, cfg Config, ws string, v *Version, calls []
 			side.Style = st.name
 			break
 		}
-		lastErr = out
+		e := out
 		if i := strings.Index(string(pb), "\n// Error:\n"); i >= 0 {
-			lastErr = directive(string(pb)[i+len("\n// Error:\n"):]) + " / " + out
+			e = directive(string(pb)[i+len("\n// Error:\n"):]) + " / " + out
+		}
+		if lastErr == "" {
+			// The first dialect is the current one; its error says most.
+			lastErr = e
 		}
 	}
 	clearFiletests(filepath.Join(ws, "pkg"), cfg.Nonce)
@@ -822,7 +1029,13 @@ func marker(nonce, what string) string { return "PLUMB" + nonce + what }
 func filetest(id, nonce, pkgPath, realmAddr string, coins int64, c Call, st style, probe bool) string {
 	var b strings.Builder
 	pkg := "p" + nonce + id
-	fmt.Fprintf(&b, "// PKGPATH: gno.land/r/plumb/sim/%s\n// MAXALLOC: %d\n\npackage %s\n\nimport (\n\t\"chain\"\n\t\"chain/banker\"\n\t\"testing\"\n\n\ttarget %q\n)\n\n", pkg, MaxAlloc, pkg, pkgPath)
+	alias := "target"
+	if c.Func == "" {
+		// No call to make (a probe for a package with nothing to call): the
+		// import only has to build.
+		alias = "_"
+	}
+	fmt.Fprintf(&b, "// PKGPATH: gno.land/r/plumb/sim/%s\n// MAXALLOC: %d\n\npackage %s\n\nimport (\n\t\"chain\"\n\t\"chain/banker\"\n\t\"testing\"\n\n\t%s %q\n)\n\n", pkg, MaxAlloc, pkg, alias, pkgPath)
 	fmt.Fprintf(&b, "func coins(a address) string { return %s }\n\n", fmt.Sprintf(st.coins, "a"))
 	if c.Persona.Realm != "" && !probe {
 		fmt.Fprintf(&b, "func viaRealm(cur realm) {\n\ttarget.%s(%s)\n}\n\n", c.Func, strings.Join(append([]string{fwdCross(st)}, c.Args...), ", "))
@@ -838,6 +1051,28 @@ func filetest(id, nonce, pkgPath, realmAddr string, coins int64, c Call, st styl
 		return b.String()
 	}
 	fmt.Fprintf(&b, "\ttesting.IssueCoins(plumbRealm, chain.Coins{{\"ugnot\", %d}})\n", coins)
+	for i, p := range c.Pre {
+		if p.Persona.Realm != "" {
+			continue
+		}
+		if p.Persona.Addr != "" {
+			fmt.Fprintf(&b, "\ttesting.IssueCoins(address(%q), chain.Coins{{\"ugnot\", %d}})\n\ttesting.SetOriginCaller(address(%q))\n", p.Persona.Addr, CallerCoins, p.Persona.Addr)
+		} else if i > 0 {
+			continue // the default account is the caller only before any other is set
+		}
+		pc := fmt.Sprintf("target.%s(%s)", p.Func, strings.Join(append([]string{st.crossArg}, p.Args...), ", "))
+		if len(p.Results) > 0 {
+			blanks := make([]string, len(p.Results))
+			for i := range blanks {
+				blanks[i] = "_"
+			}
+			pc = strings.Join(blanks, ", ") + " = " + pc
+		}
+		fmt.Fprintf(&b, "\t%s\n", pc)
+	}
+	if len(c.Pre) > 0 {
+		fmt.Fprintf(&b, "\tprintln(%q)\n", marker(nonce, "PRE"))
+	}
 	if c.Persona.Addr != "" {
 		fmt.Fprintf(&b, "\tplumbCaller := address(%q)\n\ttesting.IssueCoins(plumbCaller, chain.Coins{{\"ugnot\", %d}})\n\ttesting.SetOriginCaller(plumbCaller)\n", c.Persona.Addr, CallerCoins)
 	} else {
