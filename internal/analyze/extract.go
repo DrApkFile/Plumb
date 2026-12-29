@@ -766,11 +766,17 @@ func callGuard(name string, ce *ast.CallExpr, text func(ast.Node) string, caller
 	for _, a := range ce.Args {
 		ast.Inspect(a, func(x ast.Node) bool {
 			switch t := x.(type) {
+			case *ast.FuncLit:
+				// A closure handed to a check (DoByPrevious(..., func(){...}))
+				// is the work it guards, not part of the check.
+				return false
 			case *ast.Ident:
 				if callerWordRe.MatchString(t.Name) || callerLocals[t.Name] {
 					g.Identity, g.Strong = true, true
 				}
-				g.Idents = append(g.Idents, t.Name)
+				if !amountNameRe.MatchString(t.Name) {
+					g.Idents = append(g.Idents, t.Name)
+				}
 			case *ast.CallExpr:
 				if id, ok := t.Fun.(*ast.Ident); ok && callerFuncs[id.Name] {
 					g.Identity, g.Strong = true, true
@@ -784,6 +790,10 @@ func callGuard(name string, ce *ast.CallExpr, text func(ast.Node) string, caller
 	}
 	return g
 }
+
+// amountNameRe: names of amounts and limits, which a check can take beside
+// the caller without being a list of who may act.
+var amountNameRe = regexp.MustCompile(`(?i)(amount|balance|fee|price|limit|^min|^max|cap$|count|deposit|threshold|duration|delay|timeout)`)
 
 // callerWordRe: names that are about the caller wherever they appear.
 var callerWordRe = regexp.MustCompile(`(?i)^(caller|sender|signer|previous|previousrealm|origincaller|isuser|isusercall|isorigincall|msgsender)$`)
@@ -1102,6 +1112,8 @@ func guardOf(n *ast.IfStmt, text func(ast.Node) string, callerLocals, callerFunc
 	}
 	ast.Inspect(cond, func(x ast.Node) bool {
 		switch t := x.(type) {
+		case *ast.FuncLit:
+			return false // a closure's body is not the condition
 		case *ast.BinaryExpr:
 			if t.Op == token.EQL || t.Op == token.NEQ {
 				addDirect(t.X)
@@ -1129,6 +1141,8 @@ func guardOf(n *ast.IfStmt, text func(ast.Node) string, callerLocals, callerFunc
 	})
 	ast.Inspect(cond, func(x ast.Node) bool {
 		switch t := x.(type) {
+		case *ast.FuncLit:
+			return false
 		case *ast.Ident:
 			if !goWords[t.Name] && !qualRe.MatchString(t.Name+".") {
 				words[strings.ToLower(t.Name)] = true

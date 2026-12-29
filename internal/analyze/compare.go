@@ -384,7 +384,10 @@ func Compare(old, new *Shape) []Finding {
 			f.Detail = fmt.Sprintf("The old version imported %s; the new one imports %s, which is used under the same name, so the code reads the same. Check who publishes the new package and what it does.", was, p)
 		case swapped:
 			f.Detail = fmt.Sprintf("The new version moves from %s to %s (a new version of the same package). Read what changed in it.", was, p)
-			if realm && usedByPayer(new, importName(p)) {
+			if fn := extMathChanged(old, new, was, p); realm && fn != "" {
+				f.Severity = Medium
+				f.Detail += " Its " + fn + " computes differently now, and code that moves funds uses it."
+			} else if realm && paysThrough(new, p) {
 				f.Severity = Medium
 				f.Detail += " Code that moves funds uses it, so a change in its maths can change an amount."
 			}
@@ -558,6 +561,75 @@ func storedWrite(add func(Finding), k string, o, n *Func, sh *Shape) {
 	add(Finding{Severity: sev, Rule: RuleStoredWrite, Func: k, File: n.File, Line: n.Line, Approx: n.Approx,
 		Title:  "Method changes stored data: " + k,
 		Detail: fmt.Sprintf("%s %s changes the %s it is called on, without taking `cur realm`, and %s. Code that holds one can call it, and it runs with this realm's authority. Check who can reach these values and what the method lets them change.", k, what, n.Recv, where)})
+}
+
+// extMathChanged: when both versions of a swapped import were read, the
+// first function that a paying function calls whose numbers or operators
+// differ between the two package versions ("" when none).
+func extMathChanged(old, new *Shape, was, now string) string {
+	oe, ne := old.Ext[was], new.Ext[now]
+	if oe == nil || ne == nil {
+		return ""
+	}
+	for _, k := range sortedKeys(new.Funcs) {
+		f := new.Funcs[k]
+		c, _ := reaches(new, f, coinCalls)
+		t, _ := reaches(new, f, tokenCalls)
+		if c == "" && t == "" {
+			continue
+		}
+		for _, call := range sortedKeys(f.PkgCalls) {
+			if f.PkgCalls[call] != now {
+				continue
+			}
+			name := call[strings.LastIndexByte(call, '.')+1:]
+			of, nf := oe.Funcs[name], ne.Funcs[name]
+			if of == nil || nf == nil {
+				continue
+			}
+			if !sameBag(of.Nums, nf.Nums) || !sameBag(of.Ops, nf.Ops) || !sameBag(of.OpSeqs, nf.OpSeqs) || !sameBag(of.Denoms, nf.Denoms) {
+				return now + "." + name
+			}
+		}
+	}
+	return ""
+}
+
+// stdCallerCheck: the old check asked what kind of caller this is (a user,
+// the origin) and the new one is gno's own standard call for the same.
+func stdCallerCheck(old, call string) bool {
+	name := call[strings.LastIndexByte(call, '.')+1:]
+	if !regexp.MustCompile(`^(IsUserCall|IsUser|IsOriginCall|AssertOriginCall|AssertIsUserCall)$`).MatchString(name) {
+		return false
+	}
+	return regexp.MustCompile(`\b(IsUser|IsUserCall|IsOriginCall|AssertOriginCall)\(`).MatchString(old)
+}
+
+// mathCallRe: calls into a package that compute or move amounts.
+var mathCallRe = regexp.MustCompile(`(?i)(mul|div|add|sub|calc|compute|fee|price|rate|amount|pay|send|transfer|mint|burn|swap|quote|convert|scale|percent|bps|round|sqrt|pow|balance|share|reward|interest)`)
+
+// paysThrough reports whether a function that moves funds calls something
+// in package path that computes or moves amounts.
+func paysThrough(sh *Shape, path string) bool {
+	for _, k := range sortedKeys(sh.Funcs) {
+		f := sh.Funcs[k]
+		uses := false
+		for c, p := range f.PkgCalls {
+			if p == path && mathCallRe.MatchString(c[strings.LastIndexByte(c, '.')+1:]) {
+				uses = true
+			}
+		}
+		if !uses {
+			continue
+		}
+		if c, _ := reaches(sh, f, coinCalls); c != "" {
+			return true
+		}
+		if t, _ := reaches(sh, f, tokenCalls); t != "" {
+			return true
+		}
+	}
+	return false
 }
 
 // usedByPayer reports whether a function that moves funds uses name.
@@ -1136,6 +1208,10 @@ func guards(add func(Finding), k string, o, n *Func, oldS, newS *Shape, approx b
 			add(Finding{Severity: Medium, Rule: RuleAuthRemoved, Func: k, File: n.File, Line: n.Line, Approx: approx,
 				Title:  "Access check rewritten: " + k,
 				Detail: fmt.Sprintf("%s no longer has `%s`; a new check on the same holder replaces it. Check it refuses the same callers.", k, clip(l.Text))})
+		case viaCall != "" && stdCallerCheck(l.Text, viaCall):
+			add(Finding{Severity: Low, Rule: RuleAuthRemoved, Func: k, File: n.File, Line: n.Line, Approx: approx,
+				Title:  "Access check rewritten with a standard call: " + k,
+				Detail: fmt.Sprintf("%s no longer has `%s` and calls %s, a standard gno check on the caller, instead. Check it asks the same thing.", k, clip(l.Text), viaCall)})
 		case viaCall != "" && !resolvable(newS, viaCall):
 			add(Finding{Severity: Medium, Rule: RuleAuthRemoved, Func: k, File: n.File, Line: n.Line, Approx: approx,
 				Title:  "Access check moved into a call plumb cannot read: " + k,

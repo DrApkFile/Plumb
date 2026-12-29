@@ -94,7 +94,12 @@ var hiddenRe = regexp.MustCompile("[\u202a-\u202e\u2066-\u2069\u200b-\u200f\u206
 // Build compares two loaded packages.
 func Build(oldP, newP *source.Package, opt Options) *Result {
 	side := func(p *source.Package) Side {
-		s := Side{Name: p.Name, Path: p.Path, Remote: p.Remote, Files: len(p.Files), Creator: source.Creator(modOf(p))}
+		s := Side{Name: p.Name, Path: p.Path, Remote: p.Remote, Files: len(p.Files)}
+		if p.Remote {
+			// Only the chain's own gnomod.toml says who deployed; a local
+			// folder could claim anyone.
+			s.Creator = source.Creator(modOf(p))
+		}
 		if p.Remote {
 			s.Node, s.Height = opt.Node, opt.Height
 		}
@@ -317,7 +322,7 @@ func fileSummary(r *Result) (added, removed, changed, tests int) {
 }
 
 // disclaimer is printed with every result, clean or not.
-const disclaimer = "Each line is a place to read, not a verdict. plumb compares code against 20 known patterns; a clean result means none of them changed, not that the new version is safe. Read the diff."
+const disclaimer = "Each line is a place to read, not a verdict. plumb compares code against 21 known patterns (and, with -simulate, a small set of calls); a clean result means none of them changed, not that the new version is safe. Read the diff."
 
 func countLine(r *Result) string {
 	if len(r.Findings) == 0 {
@@ -654,7 +659,7 @@ func mdCell(s string) string {
 	// Escape backslashes first, then anything Markdown or GitHub would act on:
 	// tables, HTML, emphasis, links, @-mentions and #-references.
 	r := strings.NewReplacer("\\", "\\\\", "|", "\\|", "<", "&lt;", ">", "&gt;", "`", "'", "\n", " ", "*", "\\*",
-		"_", "\\_", "[", "\\[", "]", "\\]", "@", "&#64;", "#", "&#35;", "http", "h&#116;tp")
+		"_", "\\_", "[", "\\[", "]", "\\]", "@", "&#64;", "#", "&#35;", "http", "h&#116;tp", "www.", "www&#46;", "WWW.", "WWW&#46;")
 	return r.Replace(s)
 }
 

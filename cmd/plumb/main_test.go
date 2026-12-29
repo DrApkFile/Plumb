@@ -158,7 +158,9 @@ func TestFailOnSeesEveryFinding(t *testing.T) {
 	if code != exitFindings {
 		t.Fatalf("-fail-on high returned %d\n%s", code, out)
 	}
-	if i, j := strings.Index(out, "HIGH"), strings.Index(out, "MEDIUM"); i < 0 || j < 0 || i > j {
+	// A local folder's gnomod.toml can claim any deployer, so it is no longer
+	// reported; only the high finding is expected here.
+	if i, j := strings.Index(out, "HIGH"), strings.Index(out, "MEDIUM"); i < 0 || (j >= 0 && i > j) {
 		t.Fatalf("findings not ordered high first:\n%s", out)
 	}
 }
