@@ -15,6 +15,8 @@ to read first: lost access checks, new ways for money to leave, new admin
 powers, changed fees, swapped imports and hidden characters. It only reads. It
 never signs, sends or holds anything, and it needs no key.
 
+![plumb comparing two versions of a sample realm](docs/demo.gif)
+
 ## Why
 
 A one-word rename can hide a lost check. In this upgrade the diff looks like
